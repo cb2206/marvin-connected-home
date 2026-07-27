@@ -27,10 +27,17 @@ POLICY_SIGN_IN: Final = "B2C_1A_AuroraSignInRegister"
 POLICY_PASSWORD_RESET: Final = "B2C_1A_AuroraPasswordReset"
 POLICY_PROFILE_EDIT: Final = "B2C_1A_AuroraProfileEdit"
 
-#: ``offline_access`` is requested by the app, so refresh tokens are issued.
-#: ``openid`` yields the id_token; the client id as a scope yields an access
-#: token audienced for the API itself (standard B2C practice).
-B2C_SCOPES: Final = ("openid", "offline_access", B2C_CLIENT_ID)
+#: Exactly what the mobile app requests, captured from its authorize call.
+#: ``offline_access`` is why refresh tokens are issued. Note the client id is
+#: *not* included as a scope -- B2C still audiences the resulting access token
+#: to the client itself, and that is the token the API accepts.
+B2C_SCOPES: Final = ("openid", "offline_access")
+
+#: The app's registered redirect. A custom scheme, so it cannot be received by
+#: a web server; a consumer must either intercept it (mobile) or have the user
+#: paste the resulting URL back (desktop, Home Assistant). New redirect URIs
+#: cannot be registered against Marvin's tenant.
+B2C_REDIRECT_URI: Final = "aurora://login/verify"
 
 TOKEN_EXPIRY_MARGIN: Final = 300
 """Refresh this many seconds before nominal expiry."""

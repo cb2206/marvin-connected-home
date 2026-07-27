@@ -81,15 +81,28 @@ All of these are handled by this library. They are listed because anyone reading
 
 Azure AD B2C, using the mobile app's public client id (it ships in the APK; Marvin offers no third-party registration).
 
-The interactive sign-in leg is **not fully settled**. The app's registered `redirect_uri` could not be recovered from the APK, and new ones cannot be registered against Marvin's tenant. Token *refresh* works — the app requests `offline_access`, and sessions appear to survive for months.
+| | |
+|---|---|
+| Tenant | `marvinwindowsb2c.onmicrosoft.com` |
+| Client id | `0d117826-a605-4d81-999e-ae67e85de895` |
+| Policy | `B2C_1A_AuroraSignInRegister` |
+| Redirect | `aurora://login/verify` |
+| Scopes | `openid offline_access` |
+| Flow | authorization code + PKCE |
 
-So the library separates obtaining a token from using one:
+Sign in with `scripts/login.py`, which prints an authorize URL and then redeems the redirect you land on. Verified end to end, including renewal.
 
-- `StaticTokenProvider` — bring your own token; usable today
-- `B2CTokenProvider` — owns refresh, plus `build_authorization_url()` for whatever redirect your application can actually receive
+**The bearer is the `id_token`, not an access token.** Because Marvin requests no resource scope, B2C returns only `id_token` and `refresh_token`. Their app sends the id_token as its bearer — hence a token with `aud=<client_id>` and an `emailAddress` claim — so this library does the same. Worth knowing that this is unusual: id_tokens are meant to identify a user to a client, not to authorise API calls. If Marvin ever require a properly-audienced access token, this breaks.
+
+**The redirect is a custom URI scheme**, so no web server can receive it and new redirects cannot be registered against Marvin's tenant. Desktop and headless consumers have to collect the code by hand — Chrome keeps the failed `aurora://` URL in the address bar; Safari discards it, in which case read the `Location` header of the final 302 from DevTools with *Preserve log* enabled.
+
+Token handling is pluggable:
+
+- `B2CTokenProvider` — the normal path; owns refresh and rotates the stored token
+- `StaticTokenProvider` — bring your own token, for testing
 - `TokenProvider` — the protocol the client depends on, so you can implement your own
 
-If Marvin's API turns out to expose the device-authorization-style pairing their Control4 driver appears to use, that would be the best fit for headless consumers and belongs here as a third provider.
+If Marvin expose the device-authorization pairing their Control4 driver hints at, that would suit headless consumers better and belongs here as a third provider.
 
 ## Development
 

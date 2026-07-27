@@ -191,16 +191,22 @@ class B2CTokenProvider:
             async with self._session.post(url, data=data) as response:
                 body: dict[str, Any] = await response.json(content_type=None)
                 if response.status != 200:
-                    raise MarvinAuthError(
-                        f"Token request failed ({response.status}): "
-                        f"{body.get('error_description') or body.get('error') or 'unknown error'}"
-                    )
+                    detail = body.get("error_description") or body.get("error") or "unknown error"
+                    raise MarvinAuthError(f"Token request failed ({response.status}): {detail}")
         except ClientError as err:
             raise MarvinConnectionError(f"Could not reach the token endpoint: {err}") from err
 
-        token = body.get("access_token")
+        # Marvin requests only "openid offline_access" -- no resource scope -- so
+        # B2C returns an id_token and refresh_token but *no* access_token. The
+        # mobile app sends that id_token as its bearer, which is why the token
+        # the API accepts carries aud=<client_id> and an emailAddress claim.
+        token = body.get("access_token") or body.get("id_token")
         if not token:
-            raise MarvinAuthError("Token response contained no access_token")
+            present = ", ".join(sorted(k for k in body if "token" in k.lower())) or "none"
+            raise MarvinAuthError(
+                "Token response contained neither access_token nor id_token "
+                f"(token-ish fields present: {present})"
+            )
 
         self._access_token = token
         # Refresh tokens rotate on use; keep the old one only if none was sent.

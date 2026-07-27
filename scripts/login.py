@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Interactive sign-in, producing a refresh token.
+
+Marvin's B2C app registers ``aurora://login/verify`` as its redirect -- a custom
+scheme no web server can receive, and new redirects cannot be registered against
+their tenant. So the authorization code is collected by hand, in two steps.
+
+Step 1 -- get the sign-in URL::
+
+    python scripts/login.py
+
+Step 2 -- sign in, then redeem the redirect you were sent to::
+
+    python scripts/login.py --redirect 'aurora://login/verify?code=...'
+
+The PKCE verifier is held in .marvin-pkce.json between the two steps, so this
+never depends on interactive stdin (pasting a long URL at an ``input()`` prompt
+is unreliable in some terminals).
+
+Recovering the redirect URL: after signing in, the browser will fail to open
+``aurora://...``. Chrome keeps the failed URL in the address bar; Safari discards
+it. If your browser hides it, open DevTools, tick *Preserve log* on the Network
+tab, and read the ``Location`` header of the final 302 from ``b2clogin.com``.
+
+PKCE means the code alone is useless to anyone who intercepts it -- only the
+verifier stored locally can redeem it. Tokens are written to
+.marvin-tokens.json (mode 0600) and never printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import pathlib
+import sys
+from urllib.parse import parse_qs, urlparse
+
+import aiohttp
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
+
+from marvin_connected_home import B2CTokenProvider, MarvinError, generate_pkce_pair
+from marvin_connected_home.const import B2C_REDIRECT_URI
+
+PKCE_FILE = pathlib.Path(".marvin-pkce.json")
+TOKENS_FILE = pathlib.Path(".marvin-tokens.json")
+
+
+def _write_private(path: pathlib.Path, payload: dict[str, object]) -> None:
+    path.write_text(json.dumps(payload, indent=2))
+    path.chmod(0o600)
+
+
+async def start() -> int:
+    verifier, challenge = generate_pkce_pair()
+    async with aiohttp.ClientSession() as session:
+        url = B2CTokenProvider(session).build_authorization_url(
+            B2C_REDIRECT_URI, challenge, state="cli"
+        )
+    _write_private(PKCE_FILE, {"verifier": verifier})
+
+    print("\n1. Open this URL in Chrome and sign in:\n")
+    print(url)
+    print(
+        f"\n2. The browser will fail to open '{B2C_REDIRECT_URI}?code=...'. That is"
+        "\n   expected. Copy the full URL from the address bar.\n"
+        "\n3. Then run:\n"
+        "\n   python scripts/login.py --redirect '<paste the URL here>'\n"
+    )
+    return 0
+
+
+async def redeem(redirect: str) -> int:
+    if not PKCE_FILE.exists():
+        print("No pending sign-in. Run without --redirect first.", file=sys.stderr)
+        return 1
+
+    code = _extract_code(redirect)
+    if not code:
+        print("No ?code= found in that value.", file=sys.stderr)
+        if "error" in redirect:
+            print(f"It looks like an error response: {redirect}", file=sys.stderr)
+        return 1
+
+    verifier = json.loads(PKCE_FILE.read_text())["verifier"]
+
+    async with aiohttp.ClientSession() as session:
+        provider = B2CTokenProvider(session)
+        try:
+            await provider.async_exchange_code(code, verifier, B2C_REDIRECT_URI)
+        except MarvinError as err:
+            print(f"Code exchange failed: {err}", file=sys.stderr)
+            return 1
+
+        if not provider.refresh_token:
+            print(
+                "Exchange succeeded but no refresh token was issued, so the session "
+                "cannot be renewed. Check that 'offline_access' is in the scopes.",
+                file=sys.stderr,
+            )
+            return 1
+
+        _write_private(
+            TOKENS_FILE,
+            {"refresh_token": provider.refresh_token, "expires_at": provider.expires_at},
+        )
+        print(f"Signed in. Refresh token written to {TOKENS_FILE} (not printed).")
+
+        # Renewal is the whole reason this script exists -- prove it works now
+        # rather than discovering an hour later that it does not.
+        try:
+            await provider.async_refresh()
+        except MarvinError as err:
+            print(f"Warning: refresh failed on first use: {err}", file=sys.stderr)
+            return 1
+        _write_private(
+            TOKENS_FILE,
+            {"refresh_token": provider.refresh_token, "expires_at": provider.expires_at},
+        )
+        print("Refresh verified: the session renews without signing in again.")
+
+    PKCE_FILE.unlink(missing_ok=True)
+    return 0
+
+
+def _extract_code(value: str) -> str | None:
+    """Accept a full redirect URL, a bare query string, or just the code."""
+    value = value.strip().strip("'\"")
+    if not value:
+        return None
+    if "=" not in value:
+        return value
+    query = parse_qs(urlparse(value).query or value.lstrip("?"))
+    found = query.get("code")
+    return found[0] if found else None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--redirect",
+        help="the aurora://login/verify?code=... URL you were redirected to",
+    )
+    args = parser.parse_args()
+    return asyncio.run(redeem(args.redirect) if args.redirect else start())
+
+
+if __name__ == "__main__":
+    sys.exit(main())
