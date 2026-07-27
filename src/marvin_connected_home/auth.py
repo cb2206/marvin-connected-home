@@ -1,0 +1,213 @@
+"""Authentication against Azure AD B2C.
+
+Design note -- why this is pluggable
+------------------------------------
+Marvin's B2C policy (``B2C_1A_AuroraSignInRegister``) is an interactive
+sign-in/sign-up policy, so the standard flow is authorization-code-with-PKCE
+through a browser. The mobile app's registered ``redirect_uri`` could not be
+recovered from the APK, and we cannot register one of our own against Marvin's
+tenant. That leaves the interactive leg genuinely unsettled.
+
+Rather than guess, this module separates *obtaining* a token from *using* one:
+
+* :class:`TokenProvider` is the only interface the API client depends on.
+* :class:`StaticTokenProvider` makes the library usable today with a token
+  acquired by any means.
+* :class:`B2CTokenProvider` owns refresh -- the part we do know works, since the
+  app requests ``offline_access``.
+* :meth:`B2CTokenProvider.build_authorization_url` supports the interactive leg
+  for whichever redirect the embedding application can actually receive.
+
+If Marvin's API turns out to expose the device-authorization style pairing that
+their Control4 driver appears to use (a verification URL plus a user code), that
+belongs here as a third provider -- it would be the best fit for headless
+consumers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import logging
+import secrets
+import time
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlencode
+
+from aiohttp import ClientError, ClientSession
+
+from .const import (
+    B2C_CLIENT_ID,
+    B2C_HOST,
+    B2C_SCOPES,
+    B2C_TENANT_NAME,
+    POLICY_SIGN_IN,
+    TOKEN_EXPIRY_MARGIN,
+)
+from .exceptions import MarvinAuthError, MarvinConnectionError
+
+_LOGGER = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class TokenProvider(Protocol):
+    """Supplies a currently-valid access token."""
+
+    async def async_get_access_token(self) -> str: ...
+
+
+class StaticTokenProvider:
+    """Wraps a token obtained elsewhere.
+
+    Useful for testing and for consumers that manage the OAuth dance
+    themselves. Performs no renewal, so it will start raising once the token
+    expires (nominally one hour).
+    """
+
+    def __init__(self, access_token: str) -> None:
+        self._token = access_token
+
+    async def async_get_access_token(self) -> str:
+        return self._token
+
+
+def generate_pkce_pair() -> tuple[str, str]:
+    """Return ``(code_verifier, code_challenge)`` for PKCE S256."""
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(64)).decode().rstrip("=")
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    return verifier, challenge
+
+
+class B2CTokenProvider:
+    """Holds a refresh token and exchanges it for access tokens as needed."""
+
+    def __init__(
+        self,
+        session: ClientSession,
+        *,
+        refresh_token: str | None = None,
+        access_token: str | None = None,
+        expires_at: float | None = None,
+        policy: str = POLICY_SIGN_IN,
+        client_id: str = B2C_CLIENT_ID,
+    ) -> None:
+        self._session = session
+        self._refresh_token = refresh_token
+        self._access_token = access_token
+        self._expires_at = expires_at or 0.0
+        self._policy = policy
+        self._client_id = client_id
+        self._lock = asyncio.Lock()
+
+    # -- properties for persisting the session --------------------------
+
+    @property
+    def refresh_token(self) -> str | None:
+        """Persist this. It rotates, so re-read it after every renewal."""
+        return self._refresh_token
+
+    @property
+    def expires_at(self) -> float:
+        return self._expires_at
+
+    # -- interactive leg ------------------------------------------------
+
+    def build_authorization_url(
+        self, redirect_uri: str, code_challenge: str, *, state: str | None = None
+    ) -> str:
+        """Build the B2C authorize URL for an authorization-code + PKCE flow.
+
+        ``redirect_uri`` must be one Marvin's tenant already accepts for this
+        client id; we cannot add new ones. See the module docstring.
+        """
+        query = {
+            "client_id": self._client_id,
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "scope": " ".join(B2C_SCOPES),
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+            "response_mode": "query",
+        }
+        if state:
+            query["state"] = state
+        return f"{self._authority}/oauth2/v2.0/authorize?{urlencode(query)}"
+
+    async def async_exchange_code(
+        self, code: str, code_verifier: str, redirect_uri: str
+    ) -> None:
+        """Exchange an authorization code for tokens."""
+        await self._token_request(
+            {
+                "grant_type": "authorization_code",
+                "client_id": self._client_id,
+                "code": code,
+                "code_verifier": code_verifier,
+                "redirect_uri": redirect_uri,
+                "scope": " ".join(B2C_SCOPES),
+            }
+        )
+
+    # -- token lifecycle ------------------------------------------------
+
+    async def async_get_access_token(self) -> str:
+        async with self._lock:
+            if self._access_token and time.time() < self._expires_at - TOKEN_EXPIRY_MARGIN:
+                return self._access_token
+            if not self._refresh_token:
+                raise MarvinAuthError(
+                    "No valid access token and no refresh token available; "
+                    "interactive sign-in is required"
+                )
+            await self._async_refresh_locked()
+            assert self._access_token is not None
+            return self._access_token
+
+    async def async_refresh(self) -> None:
+        async with self._lock:
+            await self._async_refresh_locked()
+
+    async def _async_refresh_locked(self) -> None:
+        if not self._refresh_token:
+            raise MarvinAuthError("No refresh token available")
+        await self._token_request(
+            {
+                "grant_type": "refresh_token",
+                "client_id": self._client_id,
+                "refresh_token": self._refresh_token,
+                "scope": " ".join(B2C_SCOPES),
+            }
+        )
+
+    @property
+    def _authority(self) -> str:
+        return f"{B2C_HOST}/{B2C_TENANT_NAME}.onmicrosoft.com/{self._policy}"
+
+    async def _token_request(self, data: dict[str, str]) -> None:
+        url = f"{self._authority}/oauth2/v2.0/token"
+        try:
+            async with self._session.post(url, data=data) as response:
+                body: dict[str, Any] = await response.json(content_type=None)
+                if response.status != 200:
+                    raise MarvinAuthError(
+                        f"Token request failed ({response.status}): "
+                        f"{body.get('error_description') or body.get('error') or 'unknown error'}"
+                    )
+        except ClientError as err:
+            raise MarvinConnectionError(f"Could not reach the token endpoint: {err}") from err
+
+        token = body.get("access_token")
+        if not token:
+            raise MarvinAuthError("Token response contained no access_token")
+
+        self._access_token = token
+        # Refresh tokens rotate on use; keep the old one only if none was sent.
+        self._refresh_token = body.get("refresh_token") or self._refresh_token
+        try:
+            lifetime = int(body.get("expires_in", 3600))
+        except (TypeError, ValueError):
+            lifetime = 3600
+        self._expires_at = time.time() + lifetime
+        _LOGGER.debug("Renewed access token, valid for %ss", lifetime)

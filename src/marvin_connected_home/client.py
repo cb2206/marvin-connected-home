@@ -1,0 +1,346 @@
+"""REST client for the Marvin Connected Home API."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from aiohttp import ClientError, ClientSession
+
+from .auth import TokenProvider
+from .const import API_BASE
+from .exceptions import (
+    MarvinAPIError,
+    MarvinAuthError,
+    MarvinCommandError,
+    MarvinConnectionError,
+    MarvinError,
+    MarvinPermissionError,
+)
+from .models import House
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class MarvinClient:
+    """Async client for the Marvin cloud API.
+
+    Parameters
+    ----------
+    double_bearer:
+        The Marvin app sends ``Authorization: Bearer Bearer <jwt>`` -- a doubled
+        scheme, evidently a bug on their side that the API tolerates. Whether a
+        single ``Bearer`` is *also* accepted has not been tested. This defaults
+        to the spec-correct single form; set it to ``True`` if the API rejects
+        that. See :meth:`async_probe_auth_header`.
+    """
+
+    def __init__(
+        self,
+        session: ClientSession,
+        token_provider: TokenProvider,
+        *,
+        base_url: str = API_BASE,
+        double_bearer: bool = False,
+    ) -> None:
+        self._session = session
+        self._tokens = token_provider
+        self._base = base_url.rstrip("/")
+        self._double_bearer = double_bearer
+
+    # -- reads ----------------------------------------------------------
+
+    async def async_get_user(self) -> dict[str, Any]:
+        return await self._request("GET", "/users")
+
+    async def async_get_houses(self) -> list[dict[str, Any]]:
+        payload = await self._request("GET", "/houses")
+        return _as_list(payload)
+
+    async def async_get_house(self, house_id: str, *, with_assets: bool = True) -> House:
+        """Fetch a house.
+
+        ``GET /houses/{id}`` returns house-level data but only *stub* assets
+        (``{id, name}``), so by default this also fetches
+        ``GET /houses/{id}/assets`` for the full device tree. Pass
+        ``with_assets=False`` to skip that second call when only house-level
+        data is wanted.
+        """
+        payload = await self._request("GET", f"/houses/{house_id}")
+        records = _records(payload)
+        if not records:
+            raise MarvinAPIError(f"No house data returned for {house_id}")
+        assets = await self.async_get_assets(house_id) if with_assets else None
+        return House.parse(records[0], assets=assets)
+
+    async def async_get_assets(self, house_id: str) -> list[dict[str, Any]]:
+        """Full asset records, including nested devices and their state."""
+        payload = await self._request("GET", f"/houses/{house_id}/assets")
+        return _records(payload)
+
+    async def async_get_asset_state(self, asset_id: str) -> dict[str, Any]:
+        """Flat device state for one asset.
+
+        Note this endpoint uses different key casing from the rest of the API
+        (``WCBfirmwareVersion`` rather than ``wcBfirmwareVersion``); the model
+        layer resolves that case-insensitively.
+        """
+        return await self._request("GET", f"/assets/{asset_id}")
+
+    async def async_get_defaults(self) -> dict[str, Any]:
+        """Server-side defaults. Believed to carry unit preferences, unconfirmed."""
+        return await self._request("GET", "/defaults")
+
+    async def async_get_config(self, asset_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/requestconfig/{asset_id}")
+
+    async def async_get_request_status(self, target_id: str) -> dict[str, Any]:
+        """Poll the result of an async command or config write.
+
+        Accepts an asset id or a house id.
+        """
+        return await self._request("GET", f"/requeststatus/{target_id}")
+
+    # -- commands -------------------------------------------------------
+
+    async def async_send_commands(self, commands: list[dict[str, Any]]) -> dict[str, Any]:
+        """Send a batch of commands.
+
+        ``/commands`` answers HTTP 200 even when individual commands fail, so
+        per-item codes are checked here and surfaced as
+        :class:`MarvinCommandError`.
+        """
+        payload = await self._request("POST", "/commands", json={"commands": commands})
+
+        failures = [
+            item
+            for item in _as_list(payload.get("response"))
+            if isinstance(item, dict) and int(item.get("code", 200)) >= 400
+        ]
+        if failures:
+            detail = "; ".join(
+                f"{f.get('command')} on {f.get('deviceId')}: {f.get('message')}" for f in failures
+            )
+            raise MarvinCommandError(f"Command(s) rejected: {detail}")
+        return payload
+
+    async def async_set_sash_position(self, target_id: str, position: int) -> None:
+        """Move a sash to *position* percent.
+
+        ``target_id`` may be an asset id, or a **house id** to broadcast to every
+        asset in that house -- which is what the app's "airflow" control does.
+        ``0`` closes and locks.
+        """
+        if not 0 <= position <= 100:
+            raise ValueError("position must be between 0 and 100")
+        await self.async_send_commands(
+            [
+                {
+                    "DeviceId": target_id,
+                    "Type": "sash",
+                    "Command": "sash",
+                    "Value": int(position),
+                    "Schema": "integer",
+                }
+            ]
+        )
+
+    async def async_stop_sash(self, asset_id: str, current_position: int) -> None:
+        """Halt travel.
+
+        The API has no stop command; the app achieves it by re-issuing the
+        current position as the target. Callers must therefore supply the live
+        position. (Note the *hardware* dry-contact terminal 2 is a true stop --
+        the cloud has no equivalent.)
+        """
+        await self.async_set_sash_position(asset_id, current_position)
+
+    # -- writes ---------------------------------------------------------
+
+    async def async_set_config(self, asset_id: str, key: str, value: Any) -> None:
+        """Write a single ``configSettings`` key.
+
+        The API expects every value as a **string**, including integers and
+        booleans, so they are coerced here. Booleans must be lowercase
+        ``"true"``/``"false"`` rather than Python's capitalised ``str(True)``.
+        """
+        encoded = ("true" if value else "false") if isinstance(value, bool) else str(value)
+        await self._request(
+            "POST", f"/setconfig/{asset_id}", json={"key": key, "value": encoded}
+        )
+
+    async def async_set_contact_position(self, asset_id: str, index: int, percent: int) -> None:
+        """Set dry-contact stop *index* (1-3) to *percent*.
+
+        The index-to-terminal mapping is an assumption, not documented; see
+        DESIGN.md. Callers should treat these as values the user confirms
+        against their own wiring.
+        """
+        if index not in (1, 2, 3):
+            raise ValueError("index must be 1, 2 or 3")
+        if not 0 <= percent <= 100:
+            raise ValueError("percent must be between 0 and 100")
+        await self.async_set_config(asset_id, f"hA{index + 1}Position", int(percent))
+
+    async def async_rename_asset(
+        self, house_id: str, asset_id: str, name: str, asset_type: str
+    ) -> None:
+        """Rename an asset. ``asset_type`` is required by the API."""
+        await self._request(
+            "PUT",
+            f"/houses/{house_id}/assets/{asset_id}",
+            json={"assetName": name, "assetType": asset_type},
+        )
+
+    async def async_set_house_preferences(self, house_id: str, **preferences: Any) -> None:
+        """Update house preferences.
+
+        Unlike ``setconfig``, this endpoint takes real JSON types.
+        """
+        if not preferences:
+            raise ValueError("no preferences given")
+        await self._request("POST", f"/houses/{house_id}/preferences", json=preferences)
+
+    async def async_set_auto_venting(self, house_id: str, enabled: bool) -> None:
+        await self.async_set_house_preferences(house_id, autoVentingEnabled=enabled)
+
+    # -- device actions -------------------------------------------------
+
+    async def async_perform_ota(self, device_id: str) -> None:
+        """Trigger a firmware update check.
+
+        Takes the **internal device id** (``eval3-...``); the asset id will not
+        work here.
+        """
+        await self._request("POST", f"/devices/performota/{device_id}", json={})
+
+    async def async_reboot_device(self, device_id: str) -> None:
+        raise NotImplementedError(
+            "The reboot endpoint has not been captured. A path of "
+            "POST /devices/reboot/{device_id} is plausible by analogy with "
+            "performota, but sending an unverified body to a live endpoint on "
+            "someone's window is not a guess worth making. Capture it first."
+        )
+
+    async def async_recalibrate_device(self, device_id: str) -> None:
+        raise NotImplementedError(
+            "The recalibrate endpoint has not been captured. It also drives the "
+            "sash through a full travel cycle, so it needs a confirmation step "
+            "once the shape is known. Capture it first."
+        )
+
+    # -- diagnostics ----------------------------------------------------
+
+    async def async_probe_auth_header(self) -> bool:
+        """Return ``True`` if the spec-correct single ``Bearer`` is accepted.
+
+        Lets a consumer settle the doubled-scheme question at runtime instead of
+        cargo-culting the app's bug.
+        """
+        original = self._double_bearer
+        self._double_bearer = False
+        try:
+            await self.async_get_user()
+        except (MarvinAuthError, MarvinPermissionError):
+            self._double_bearer = True
+            return False
+        except MarvinError:
+            self._double_bearer = original
+            raise
+        return True
+
+    # -- plumbing -------------------------------------------------------
+
+    async def _headers(self) -> dict[str, str]:
+        token = await self._tokens.async_get_access_token()
+        prefix = "Bearer Bearer" if self._double_bearer else "Bearer"
+        return {"Authorization": f"{prefix} {token}", "Accept": "application/json"}
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        url = f"{self._base}{path}"
+        try:
+            async with self._session.request(
+                method, url, headers=await self._headers(), **kwargs
+            ) as response:
+                text = await response.text()
+
+                if response.status in (401, 403):
+                    # 403 with a body usually means "role may not do this",
+                    # which re-authenticating will not fix.
+                    if response.status == 403:
+                        raise MarvinPermissionError(
+                            f"{method} {path} refused for this account's role"
+                        )
+                    raise MarvinAuthError(f"{method} {path} returned 401")
+                if response.status >= 400:
+                    raise MarvinAPIError(
+                        f"{method} {path} failed with {response.status}",
+                        status=response.status,
+                        body=text[:500],
+                    )
+                return _decode(text)
+        except ClientError as err:
+            raise MarvinConnectionError(f"{method} {path} failed: {err}") from err
+
+
+_MAX_JSON_NESTING = 3
+"""Bound on repeated decoding, so a pathological body cannot spin."""
+
+
+def _decode(text: str) -> dict[str, Any]:
+    """Parse a response body, which may be text, JSON, or JSON inside JSON.
+
+    Two separate quirks are handled here.
+
+    Write endpoints answer with bare text, inconsistently: ``Ok`` from
+    setconfig, ``OK`` from rename, ``Success`` from preferences, a sentence from
+    performota.
+
+    Read endpoints answer with **double-encoded JSON** -- the body is a JSON
+    *string* whose content is the real JSON document, so it begins with a quote
+    rather than a brace and needs decoding twice. The same double encoding
+    appears in SignalR's ``arguments[0]``, so it looks deliberate on Marvin's
+    side rather than accidental.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return {}
+    if stripped[0] not in '{["':
+        return {"message": stripped}
+
+    import json
+
+    parsed: Any = stripped
+    for attempt in range(_MAX_JSON_NESTING):
+        if not isinstance(parsed, str):
+            break
+        try:
+            parsed = json.loads(parsed)
+        except ValueError as err:
+            if attempt == 0:
+                raise MarvinAPIError(
+                    f"Malformed JSON in response: {err}", body=stripped[:500]
+                ) from err
+            # Decoded once already and the result is just a string -- that is
+            # the message, not a nested document.
+            break
+
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, str):
+        # Decoded to a plain string rather than a document.
+        return {"message": parsed}
+    return {"data": parsed}
+
+
+def _records(payload: Any) -> list[dict[str, Any]]:
+    """Unwrap the ``{"data": [...], "meta": ..., "errors": ...}`` envelope."""
+    if isinstance(payload, dict) and "data" in payload:
+        payload = payload["data"]
+    return [item for item in _as_list(payload) if isinstance(item, dict)]
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]

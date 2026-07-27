@@ -1,0 +1,105 @@
+# marvin-connected-home
+
+Async Python client for the [Marvin Connected Home](https://www.marvin.com/solutions/connected-home) cloud API — automated windows, skylights, doors and privacy glass.
+
+**Unofficial.** Marvin publishes no public API. Everything here was reverse-engineered from the Marvin Home Android app. Marvin has already re-platformed this service once (Google Cloud IoT Core → Azure), so it can change without notice.
+
+Built to be platform-agnostic so it can back a Home Assistant integration ([ha-marvin-connected-home](https://github.com/cb2206/ha-marvin-connected-home)) or anything else.
+
+## Why cloud and not local
+
+The windows are ESP32 devices holding a single outbound MQTT/TLS connection to Azure IoT Hub. A full 65,535-port scan of real hardware found **no listening ports** — no HTTP, no local MQTT, no ESPHome-style API. Local control is not achievable without modifying firmware.
+
+The upside: the cloud API pushes state over SignalR in **sub-second** time, including for changes that never went through the cloud at all. A close triggered by a dry-contact relay produced live progressive position updates and a final lock confirmation. That is markedly better than the ~10-minute polling latency Marvin's sanctioned Control4 driver is limited to.
+
+## Install
+
+```bash
+pip install marvin-connected-home
+```
+
+## Usage
+
+```python
+import aiohttp
+from marvin_connected_home import B2CTokenProvider, MarvinClient, MarvinRealtime
+
+async with aiohttp.ClientSession() as session:
+    tokens = B2CTokenProvider(session, refresh_token=saved_refresh_token)
+    client = MarvinClient(session, tokens)
+
+    houses = await client.async_get_houses()
+    house = await client.async_get_house(houses[0]["data"][0]["id"])
+
+    for asset in house.assets:
+        device = asset.primary
+        print(f"{asset.name}: {device.sash_position}% open, locked={device.locked}")
+
+    # Positions are percentages, not discrete stops.
+    await client.async_set_sash_position(house.assets[0].asset_id, 45)
+
+    # Live updates
+    realtime = MarvinRealtime(session, tokens)
+    realtime.on_asset_update(lambda a: print(f"{a.name} -> {a.primary.sash_position}%"))
+    await realtime.async_start()
+```
+
+Persist `tokens.refresh_token` after every renewal — refresh tokens rotate.
+
+## Status
+
+| Area | Status |
+|---|---|
+| Sash position (get / set) | **Verified** against hardware |
+| Lock, rain, e-brake, battery, RSSI, firmware | **Verified** |
+| Config writes (`setconfig`) | **Verified** — contact positions, rain-close, buzzer, LED |
+| House preferences (auto-venting) | **Verified** |
+| Asset rename | **Verified** |
+| Firmware update trigger | **Verified** |
+| SignalR real-time | **Verified** |
+| Shade, LED, lock, privacy-glass commands | **Inferred** from app constants — untested |
+| Group commands | Partly — house-wide broadcast verified |
+| Reboot / recalibrate | **Not implemented.** Endpoints uncaptured; the methods raise rather than guess |
+
+Verification was done against Modern Automated Casement/Awning windows only. Awaken skylights, Multi-Slide doors and CLiC privacy glass are supported on a best-effort basis via capability flags — if you own that hardware, bug reports are welcome.
+
+## Things that will bite you
+
+All of these are handled by this library. They are listed because anyone reading the raw API will hit them.
+
+**Sentinel values.** Absent numerics come back as *type minimums*, not null — `-1.7976931348623157e308` for doubles, `-2147483648` for ints — and inconsistently between sibling fields (`outdoorHumidity` uses the int sentinel inside a float while `indoorHumidity` uses the double one). Normalised to `None` via `denull()`. A sentinel recorded as a temperature will permanently corrupt long-term statistics.
+
+**Reads are double-encoded JSON.** The body is a JSON *string* whose content is the real document, so it starts with a quote, not a brace, and must be decoded twice. SignalR's `arguments[0]` does the same thing.
+
+**Writes return plain text**, inconsistently: `Ok` from setconfig, `OK` from rename, `Success` from preferences, a full sentence from performota. Anything assuming a JSON body breaks on every write.
+
+**Key casing varies by endpoint.** `GET /assets/{id}` returns `WCBfirmwareVersion`; SignalR returns `wcBfirmwareVersion`. Resolved case-insensitively here.
+
+**`GET /houses/{id}` returns only asset stubs** (`{id, name}`). The full device tree lives at `GET /houses/{id}/assets`; `async_get_house()` fetches both.
+
+## Authentication
+
+Azure AD B2C, using the mobile app's public client id (it ships in the APK; Marvin offers no third-party registration).
+
+The interactive sign-in leg is **not fully settled**. The app's registered `redirect_uri` could not be recovered from the APK, and new ones cannot be registered against Marvin's tenant. Token *refresh* works — the app requests `offline_access`, and sessions appear to survive for months.
+
+So the library separates obtaining a token from using one:
+
+- `StaticTokenProvider` — bring your own token; usable today
+- `B2CTokenProvider` — owns refresh, plus `build_authorization_url()` for whatever redirect your application can actually receive
+- `TokenProvider` — the protocol the client depends on, so you can implement your own
+
+If Marvin's API turns out to expose the device-authorization-style pairing their Control4 driver appears to use, that would be the best fit for headless consumers and belongs here as a third provider.
+
+## Development
+
+```bash
+python -m venv .venv && ./.venv/bin/pip install -e ".[dev]"
+./.venv/bin/python -m pytest
+```
+
+Never commit `.mitm` capture files — they contain live bearer tokens. `.gitignore` covers them.
+
+## Licence
+
+MIT

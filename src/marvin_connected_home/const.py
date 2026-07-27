@@ -1,0 +1,77 @@
+"""Constants for the Marvin Connected Home API.
+
+Values here were obtained by reverse-engineering the Marvin Home Android app
+(``com.marvin.home``). The API is undocumented and unofficial; see API.md.
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+# --- REST ---------------------------------------------------------------
+
+API_BASE: Final = "https://azapi.marvin.com/mch-prd/1.0"
+
+# --- Azure AD B2C -------------------------------------------------------
+
+B2C_TENANT_NAME: Final = "marvinwindowsb2c"
+B2C_TENANT_ID: Final = "96f9eb15-6ccd-4351-9ca0-94cd182c0bdb"
+B2C_HOST: Final = f"https://{B2C_TENANT_NAME}.b2clogin.com"
+
+#: Public client id of the Marvin Home mobile app. Not a secret -- it ships in
+#: the APK. Reused here because Marvin has no separate registration for
+#: third-party clients.
+B2C_CLIENT_ID: Final = "0d117826-a605-4d81-999e-ae67e85de895"
+
+POLICY_SIGN_IN: Final = "B2C_1A_AuroraSignInRegister"
+POLICY_PASSWORD_RESET: Final = "B2C_1A_AuroraPasswordReset"
+POLICY_PROFILE_EDIT: Final = "B2C_1A_AuroraProfileEdit"
+
+#: ``offline_access`` is requested by the app, so refresh tokens are issued.
+#: ``openid`` yields the id_token; the client id as a scope yields an access
+#: token audienced for the API itself (standard B2C practice).
+B2C_SCOPES: Final = ("openid", "offline_access", B2C_CLIENT_ID)
+
+TOKEN_EXPIRY_MARGIN: Final = 300
+"""Refresh this many seconds before nominal expiry."""
+
+# --- Real-time ----------------------------------------------------------
+
+SIGNALR_HUB: Final = "home"
+
+# --- Sentinels ----------------------------------------------------------
+#
+# The API returns *type minimums* rather than null for absent numerics, and it
+# is not consistent about which minimum appears in which field: for example
+# ``indoorHumidity`` uses the double minimum while ``outdoorHumidity`` uses the
+# int minimum stored in a float. Both magnitudes must therefore be checked on
+# every numeric field.
+
+SENTINEL_DOUBLE: Final = -1.7976931348623157e308
+SENTINEL_INT: Final = -2147483648
+SENTINEL_STRINGS: Final = frozenset({"Unknown", ""})
+
+_SENTINEL_DOUBLE_THRESHOLD: Final = SENTINEL_DOUBLE * 0.999
+"""Compare by magnitude; exact float equality is not safe across JSON round-trips."""
+
+
+def denull(value: object) -> object | None:
+    """Return ``None`` if *value* is one of the API's "no data" sentinels.
+
+    Applies to every numeric read from the API. Letting a sentinel through is
+    not a cosmetic bug: ``-1.79e308`` recorded as a temperature permanently
+    corrupts downstream long-term statistics.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if value == SENTINEL_INT:
+            return None
+        if float(value) <= _SENTINEL_DOUBLE_THRESHOLD:
+            return None
+        return value
+    if isinstance(value, str) and value in SENTINEL_STRINGS:
+        return None
+    return value
