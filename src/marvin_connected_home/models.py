@@ -436,19 +436,36 @@ class House:
         fully populated house, or omit it for house-level data only.
         """
         prefs = raw.get("preferences") or {}
+        # The list and detail endpoints are complementary rather than
+        # overlapping: `GET /houses` populates `state` and nulls `preferences`,
+        # `GET /houses/{id}` does the reverse, and SignalR's
+        # `PreferencesUpdated` sends preferences with `state` null. So every
+        # source has to be consulted and none can be assumed present.
+        state = raw.get("state") or {}
         environment = raw.get("environment")
         # Older payloads (and SignalR) inline the readings at house level.
         env_source = environment if isinstance(environment, dict) else raw
 
         asset_records = assets if assets is not None else (raw.get("assets") or [])
 
+        def _first(key: str) -> Any:
+            """First non-None of preferences / state / top level.
+
+            Not `a or b or c`: these are booleans, so a legitimate False would
+            fall through to the next source and read as None.
+            """
+            for source in (prefs, state, raw):
+                if (value := source.get(key)) is not None:
+                    return value
+            return None
+
         return cls(
             house_id=str(raw.get("id") or raw.get("houseId") or ""),
             name=_str(raw.get("name")),
             zip_code=_str(raw.get("zipCode")),
-            auto_venting_enabled=_bool(prefs.get("autoVentingEnabled")),
-            away_mode=_bool(prefs.get("awayModeIsActive") or raw.get("awayModeIsActive")),
-            open_condition_met=_bool(prefs.get("openConditionMet") or raw.get("openConditionMet")),
+            auto_venting_enabled=_bool(_first("autoVentingEnabled")),
+            away_mode=_bool(_first("awayModeIsActive")),
+            open_condition_met=_bool(_first("openConditionMet")),
             environment=Environment.parse(env_source),
             assets=[
                 asset

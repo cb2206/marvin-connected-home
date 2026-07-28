@@ -24,7 +24,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 from urllib.parse import urlencode, urlparse, urlunparse
 
@@ -33,7 +33,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType
 from .auth import TokenProvider
 from .const import API_BASE, NEGOTIATE_TIMEOUT
 from .exceptions import MarvinAPIError, MarvinAuthError, MarvinConnectionError
-from .models import Asset
+from .models import Asset, House
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -50,6 +50,7 @@ _HANDSHAKE = json.dumps({"protocol": "json", "version": 1}) + RECORD_SEPARATOR
 _PING = json.dumps({"type": 6}) + RECORD_SEPARATOR
 
 AssetCallback = Callable[[Asset], Awaitable[None] | None]
+HouseCallback = Callable[[House], Awaitable[None] | None]
 RawCallback = Callable[[str, list[Any]], Awaitable[None] | None]
 
 
@@ -71,6 +72,7 @@ class MarvinRealtime:
         self._reconnect_base = reconnect_base_delay
         self._reconnect_max = reconnect_max_delay
         self._asset_callbacks: list[AssetCallback] = []
+        self._house_callbacks: list[HouseCallback] = []
         self._raw_callbacks: list[RawCallback] = []
         self._task: asyncio.Task[None] | None = None
         self._closing = False
@@ -87,11 +89,28 @@ class MarvinRealtime:
 
         return _remove
 
+    def on_house_update(self, callback: HouseCallback) -> Callable[[], None]:
+        """Register a callback for ``PreferencesUpdated``. Returns an unsubscribe.
+
+        The hub pushes the whole house document whenever a preference changes,
+        so auto-venting and its limits stay live rather than waiting for the
+        next poll. Note the payload carries ``assets: null`` and ``state:
+        null`` -- it is house-level only, so consumers must merge it over
+        cached state rather than replacing the house wholesale.
+        """
+        self._house_callbacks.append(callback)
+
+        def _remove() -> None:
+            with contextlib.suppress(ValueError):
+                self._house_callbacks.remove(callback)
+
+        return _remove
+
     def on_raw_message(self, callback: RawCallback) -> Callable[[], None]:
         """Register a callback for every hub invocation, by target name.
 
         Useful for targets this library does not model yet, such as
-        ``HouseGroupStateUpdated``.
+        ``GroupStateUpdated`` and ``GroupListChanged``.
         """
         self._raw_callbacks.append(callback)
 
@@ -264,15 +283,19 @@ class MarvinRealtime:
             for asset in _parse_assets(arguments):
                 for callback in list(self._asset_callbacks):
                     await _maybe_await(callback(asset))
+        elif target == "PreferencesUpdated":
+            for house in _parse_houses(arguments):
+                for house_callback in list(self._house_callbacks):
+                    await _maybe_await(house_callback(house))
 
 
-def _parse_assets(arguments: list[Any]) -> list[Asset]:
-    """Extract assets from an ``AssetUpdated`` payload.
+def _records(arguments: list[Any]) -> Iterator[dict[str, Any]]:
+    """Yield the record dicts inside a hub invocation's arguments.
 
     Each argument is a JSON *string* rather than an object, so it needs
-    decoding a second time before the usual ``{"data": [...]}`` envelope.
+    decoding a second time before the usual ``{"data": [...]}`` envelope. Every
+    target observed so far shares this shape.
     """
-    assets: list[Asset] = []
     for argument in arguments:
         data = argument
         if isinstance(data, str):
@@ -287,8 +310,24 @@ def _parse_assets(arguments: list[Any]) -> list[Asset]:
             records = [records]
         for record in records or []:
             if isinstance(record, dict) and record.get("id"):
-                assets.append(Asset.parse(record))
-    return assets
+                yield record
+
+
+def _parse_assets(arguments: list[Any]) -> list[Asset]:
+    """Extract assets from an ``AssetUpdated`` payload."""
+    return [Asset.parse(record) for record in _records(arguments)]
+
+
+def _parse_houses(arguments: list[Any]) -> list[House]:
+    """Extract houses from a ``PreferencesUpdated`` payload.
+
+    ``assets`` is null in this payload, and passing it through to
+    ``House.parse`` would produce a house with an empty asset list -- which a
+    caller that replaced rather than merged would read as "all the windows
+    disappeared". The empty list is passed explicitly to make that shape
+    obvious at the call site.
+    """
+    return [House.parse(record, assets=[]) for record in _records(arguments)]
 
 
 async def _maybe_await(result: Any) -> None:

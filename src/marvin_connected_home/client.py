@@ -21,6 +21,28 @@ from .models import House
 
 _LOGGER = logging.getLogger(__name__)
 
+PREFERENCE_WRITE_KEYS = {
+    "temperatureUpperLimit": "tempUpperLimit",
+    "temperatureLowerLimit": "tempLowerLimit",
+    "temperatureOpenIfEnabled": "tempOpenIfEnabled",
+    "temperatureCloseIfEnabled": "tempCloseIfEnabled",
+}
+"""House preferences whose write name differs from their read name.
+
+Reading a house gives ``temperatureUpperLimit``; writing it back under that
+name does nothing. The write spelling is ``tempUpperLimit``.
+
+Only the four temperature keys are affected. ``humidityUpperLimit``,
+``humidityDewPointToggle``, ``autoVentingEnabled`` and the rest are spelled
+identically both ways, so there is no rule here to derive -- just a fact,
+established by capturing the app. Anything not listed is sent unchanged.
+
+The write names of the remaining read-only keys (``dewPoint*``,
+``indoorAirQuality*``, ``outdoorAirQuality*``, ``rainCloseIfEnabled``) are
+**unknown**: the app never wrote them, and given the asymmetry above they
+cannot be guessed. Capture them before offering them for write.
+"""
+
 
 class MarvinClient:
     """Async client for the Marvin cloud API.
@@ -199,41 +221,68 @@ class MarvinClient:
         )
 
     async def async_set_house_preferences(self, house_id: str, **preferences: Any) -> None:
-        """Update house preferences.
+        """Update house preferences in a single request.
 
         Unlike ``setconfig``, this endpoint takes real JSON types.
+
+        Keys are the names as they appear when *reading* a house; they are
+        translated to their write spelling on the way out (see
+        :data:`PREFERENCE_WRITE_KEYS`). Passing a write spelling directly also
+        works, since the translation is a no-op for names that match.
+
+        Sending several keys at once is deliberate and matches the app, which
+        posts ``{"tempLowerLimit": 65, "tempUpperLimit": 77}`` when a range
+        slider moves. Splitting a range across two requests would leave the
+        house briefly holding ``lower > upper`` -- a state the auto-venting
+        algorithm is under no obligation to handle sensibly.
         """
         if not preferences:
             raise ValueError("no preferences given")
-        await self._request("POST", f"/houses/{house_id}/preferences", json=preferences)
+        await self._request(
+            "POST",
+            f"/houses/{house_id}/preferences",
+            json={PREFERENCE_WRITE_KEYS.get(key, key): value for key, value in preferences.items()},
+        )
 
     async def async_set_auto_venting(self, house_id: str, enabled: bool) -> None:
         await self.async_set_house_preferences(house_id, autoVentingEnabled=enabled)
 
     # -- device actions -------------------------------------------------
 
-    async def async_perform_ota(self, device_id: str) -> None:
-        """Trigger a firmware update check.
+    # All three take the **internal device id** (``eval3-...``); an asset id
+    # will not work. Note that the two ``gen2`` paths are *not* reachable by
+    # analogy from ``performota`` -- the routes were guessed as
+    # ``/devices/reboot/{id}`` before capture and both guesses were wrong. Do
+    # not extrapolate a fourth action from these three; capture it.
 
-        Takes the **internal device id** (``eval3-...``); the asset id will not
-        work here.
-        """
+    async def async_perform_ota(self, device_id: str) -> None:
+        """Trigger a firmware update check."""
         await self._request("POST", f"/devices/performota/{device_id}", json={})
 
     async def async_reboot_device(self, device_id: str) -> None:
-        raise NotImplementedError(
-            "The reboot endpoint has not been captured. A path of "
-            "POST /devices/reboot/{device_id} is plausible by analogy with "
-            "performota, but sending an unverified body to a live endpoint on "
-            "someone's window is not a guess worth making. Capture it first."
-        )
+        """Reboot the on-window controller.
+
+        Fire-and-forget: the API answers immediately with a text acknowledgement
+        and there is nothing to poll afterwards. The device drops off Wi-Fi for
+        roughly a minute, so expect ``deviceOnline`` to go false and the SignalR
+        connection to re-negotiate.
+
+        Does not move the sash.
+        """
+        await self._request("POST", f"/devices/gen2/reset/reboot/{device_id}", json={})
 
     async def async_recalibrate_device(self, device_id: str) -> None:
-        raise NotImplementedError(
-            "The recalibrate endpoint has not been captured. It also drives the "
-            "sash through a full travel cycle, so it needs a confirmation step "
-            "once the shape is known. Capture it first."
-        )
+        """Run the sash calibration routine.
+
+        **This physically drives the sash through its full travel range.** On an
+        installed window that means it opens completely and closes again, which
+        is a poor surprise in rain or a locked-up house. Callers should put a
+        confirmation in front of it.
+
+        Fire-and-forget, like :meth:`async_reboot_device`. The endpoint is spelled
+        ``calibrate`` even though the app labels the control *Recalibrate*.
+        """
+        await self._request("POST", f"/devices/gen2/activate/calibrate/{device_id}", json={})
 
     # -- diagnostics ----------------------------------------------------
 

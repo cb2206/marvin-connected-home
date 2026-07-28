@@ -12,7 +12,7 @@ from .auth import (
     TokenProvider,
     generate_pkce_pair,
 )
-from .client import MarvinClient
+from .client import PREFERENCE_WRITE_KEYS, MarvinClient
 from .const import denull
 from .exceptions import (
     MarvinAPIError,
@@ -35,9 +35,10 @@ from .models import (
 )
 from .realtime import MarvinRealtime
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
+    "PREFERENCE_WRITE_KEYS",
     "Asset",
     "B2CTokenProvider",
     "Capabilities",

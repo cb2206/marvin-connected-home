@@ -69,17 +69,46 @@ to a local control path. Override with `MarvinClient(..., request_timeout=...)`.
 | Sash position (get / set) | **Verified** against hardware |
 | Lock, rain, e-brake, battery, RSSI, firmware | **Verified** |
 | Config writes (`setconfig`) | **Verified** — contact positions, rain-close, buzzer, LED |
-| House preferences (auto-venting) | **Verified** |
+| House preferences (auto-venting) | **Verified** — all limit and toggle keys; single- and multi-key bodies both accepted |
 | Asset rename | **Verified** |
 | Firmware update trigger | **Verified** |
-| SignalR real-time | **Verified** |
+| SignalR real-time | **Verified** — `AssetUpdated` and `PreferencesUpdated` modelled; `GroupStateUpdated`, `GroupListChanged`, `HouseGroupStateUpdated` reach `on_raw_message` |
 | Shade, LED, lock, privacy-glass commands | **Inferred** from app constants — untested |
-| Group commands | Partly — house-wide broadcast verified; server-side groups unverified |
-| Reboot / recalibrate | **Not implemented.** Endpoints uncaptured; the methods raise rather than guess |
+| Group commands | **There are none.** House-wide broadcast via a House id works; server-side groups have no command endpoint — the app fans out client-side into a batched `/commands` |
+| Reboot / recalibrate | **Verified.** `async_recalibrate_device` drives the sash through full travel — put a confirmation in front of it |
 
 Verification was done against Modern Automated Casement/Awning windows only. Awaken skylights, Multi-Slide doors and CLiC privacy glass are supported on a best-effort basis via capability flags — if you own that hardware, bug reports are welcome.
 
 ## Things that will bite you
+
+### Preference keys are spelled differently on read and write
+
+Reading a house gives `temperatureUpperLimit`. Writing that back does nothing — the
+write name is `tempUpperLimit`. Only the four temperature keys are affected;
+`humidityUpperLimit` and friends are identical both ways.
+
+`async_set_house_preferences` accepts read names and translates them, so this only
+bites if you build the request yourself. See `PREFERENCE_WRITE_KEYS`.
+
+The dew-point limits (`dewPointUpperLimit`, `dewPointLowerLimit`) are readable but
+their **write** names are unknown — the app never wrote them during capture. Given
+the asymmetry above, do not guess them.
+
+Pass both ends of a range in one call. The endpoint accepts multi-key bodies, and
+splitting them leaves the house transiently holding `lower > upper`.
+
+### Temperatures are Fahrenheit
+
+There is no unit field anywhere in the API. `/defaults`, the obvious candidate,
+returns `{"data": []}`. Values are Fahrenheit; Marvin sells into the US and Canada
+only. Verified on a single account, so treat it as well-evidenced rather than
+guaranteed.
+
+### `GET /houses` and `GET /houses/{id}` are complementary
+
+The list endpoint populates `state` and nulls `preferences`. The detail endpoint
+does the reverse. Neither is a superset — `awayModeIsActive` is only reachable from
+the list.
 
 All of these are handled by this library. They are listed because anyone reading the raw API will hit them.
 
