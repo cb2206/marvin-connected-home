@@ -28,17 +28,23 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlencode, urlparse, urlunparse
 
-from aiohttp import ClientError, ClientSession, WSMsgType
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType
 
 from .auth import TokenProvider
-from .const import API_BASE
-from .exceptions import MarvinAPIError, MarvinConnectionError
+from .const import API_BASE, NEGOTIATE_TIMEOUT
+from .exceptions import MarvinAPIError, MarvinAuthError, MarvinConnectionError
 from .models import Asset
 
 _LOGGER = logging.getLogger(__name__)
 
 RECORD_SEPARATOR = "\x1e"
 """SignalR frames are separator-delimited, not one-per-message."""
+
+FAILURES_BEFORE_WARNING = 10
+"""Individual connection failures are normal (Wi-Fi blips, cloud restarts) and
+logged at debug. This many *consecutive* failures suggests something structural
+-- a protocol change on Marvin's side, a broken network path -- and is worth one
+visible warning, after which the loop keeps retrying quietly."""
 
 _HANDSHAKE = json.dumps({"protocol": "json", "version": 1}) + RECORD_SEPARATOR
 _PING = json.dumps({"type": 6}) + RECORD_SEPARATOR
@@ -122,14 +128,31 @@ class MarvinRealtime:
 
     async def _run_forever(self) -> None:
         delay = self._reconnect_base
+        failures = 0
         while not self._stop_requested():
             try:
                 await self._connect_once()
                 delay = self._reconnect_base
+                failures = 0
             except asyncio.CancelledError:
                 raise
+            except MarvinAuthError as err:
+                # Retrying cannot mint a valid token. Stop and leave recovery to
+                # the consumer: its own auth path (polling, commands) will hit
+                # the same wall, trigger re-authentication, and restart us.
+                _LOGGER.warning("Realtime stopped: authentication failed (%s)", err)
+                return
             except Exception as err:  # must never kill the reconnect loop
-                _LOGGER.debug("Realtime connection ended (%s); retrying in %.0fs", err, delay)
+                failures += 1
+                if failures == FAILURES_BEFORE_WARNING:
+                    _LOGGER.warning(
+                        "Realtime connection has failed %d times in a row (last: %s); "
+                        "still retrying, but state updates are falling back to polling",
+                        failures,
+                        err,
+                    )
+                else:
+                    _LOGGER.debug("Realtime connection ended (%s); retrying in %.0fs", err, delay)
             if self._stop_requested():
                 return
             await asyncio.sleep(delay)
@@ -143,14 +166,16 @@ class MarvinRealtime:
         url = f"{self._base}/v1.1/messages/negotiate?negotiateVersion=1"
         try:
             async with self._session.post(
-                url, headers={"Authorization": f"Bearer {token}"}
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=ClientTimeout(total=NEGOTIATE_TIMEOUT),
             ) as response:
                 if response.status != 200:
                     raise MarvinAPIError(
                         f"SignalR negotiate failed with {response.status}", status=response.status
                     )
                 body = await response.json(content_type=None)
-        except ClientError as err:
+        except (TimeoutError, ClientError) as err:
             raise MarvinConnectionError(f"SignalR negotiate failed: {err}") from err
 
         hub_url = body.get("url")
@@ -166,14 +191,16 @@ class MarvinRealtime:
         negotiate_url = f"{negotiate_url}{joiner}negotiateVersion=1"
         try:
             async with self._session.post(
-                negotiate_url, headers={"Authorization": f"Bearer {hub_token}"}
+                negotiate_url,
+                headers={"Authorization": f"Bearer {hub_token}"},
+                timeout=ClientTimeout(total=NEGOTIATE_TIMEOUT),
             ) as response:
                 if response.status != 200:
                     raise MarvinAPIError(
                         f"Hub negotiate failed with {response.status}", status=response.status
                     )
                 body = await response.json(content_type=None)
-        except ClientError as err:
+        except (TimeoutError, ClientError) as err:
             raise MarvinConnectionError(f"Hub negotiate failed: {err}") from err
 
         token = body.get("connectionToken") or body.get("connectionId")

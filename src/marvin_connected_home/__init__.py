@@ -31,10 +31,11 @@ from .models import (
     Firmware,
     House,
     NetworkInfo,
+    merge_assets,
 )
 from .realtime import MarvinRealtime
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Asset",
@@ -59,4 +60,5 @@ __all__ = [
     "__version__",
     "denull",
     "generate_pkce_pair",
+    "merge_assets",
 ]

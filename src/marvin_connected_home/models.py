@@ -306,6 +306,59 @@ class Asset:
         return self.devices[0] if self.devices else None
 
 
+def merge_assets(existing: Asset, pushed: Asset) -> Asset:
+    """Merge a pushed asset update over a cached one, field-preservingly.
+
+    API.md records ``AssetUpdated`` as carrying the full asset, but that has
+    only been observed, never guaranteed -- and ``GET /houses/{id}`` already
+    demonstrates that Marvin sends *stub* assets in some contexts. If a push
+    ever arrives without ``configSettings`` or ``status``, replacing the cached
+    asset wholesale would flip contact positions, config switches and
+    online-status to unknown until the next poll repairs them.
+
+    So: pushed values win key-by-key, but sections absent from the push retain
+    their cached values. Devices are matched by id; cached devices missing from
+    the push entirely are kept. Merging works on the ``raw`` payloads and
+    re-parses, so every model invariant (sentinels, casing) still applies.
+    """
+    if not existing.raw or not pushed.raw:
+        return pushed
+
+    merged = {**existing.raw, **pushed.raw}
+
+    cached_devices = {
+        device.get("id"): device
+        for device in existing.raw.get("devices") or []
+        if isinstance(device, dict)
+    }
+    devices: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    for pushed_device in pushed.raw.get("devices") or []:
+        if not isinstance(pushed_device, dict):
+            continue
+        device_id = pushed_device.get("id")
+        seen.add(device_id)
+        cached = cached_devices.get(device_id)
+        if cached is None:
+            devices.append(pushed_device)
+            continue
+        merged_device = {**cached, **pushed_device}
+        # The stateful sections merge key-wise: a push that carries only a few
+        # state keys must not erase the rest.
+        for section in ("state", "status", "configSettings"):
+            old_section = cached.get(section)
+            new_section = pushed_device.get(section)
+            if isinstance(old_section, dict) and isinstance(new_section, dict):
+                merged_device[section] = {**old_section, **new_section}
+        devices.append(merged_device)
+    devices.extend(
+        device for device_id, device in cached_devices.items() if device_id not in seen
+    )
+    merged["devices"] = devices
+
+    return Asset.parse(merged)
+
+
 @dataclass(slots=True)
 class Environment:
     """House-level climate readings.

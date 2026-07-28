@@ -32,10 +32,11 @@ import hashlib
 import logging
 import secrets
 import time
+from collections.abc import Callable
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlencode
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from .const import (
     B2C_CLIENT_ID,
@@ -44,6 +45,7 @@ from .const import (
     B2C_TENANT_NAME,
     POLICY_SIGN_IN,
     TOKEN_EXPIRY_MARGIN,
+    TOKEN_REQUEST_TIMEOUT,
 )
 from .exceptions import MarvinAuthError, MarvinConnectionError
 
@@ -81,7 +83,19 @@ def generate_pkce_pair() -> tuple[str, str]:
 
 
 class B2CTokenProvider:
-    """Holds a refresh token and exchanges it for access tokens as needed."""
+    """Holds a refresh token and exchanges it for access tokens as needed.
+
+    Parameters
+    ----------
+    on_refresh_token_update:
+        Called with the new refresh token every time it rotates. B2C rotates
+        the refresh token on each redemption and the old one must be assumed
+        single-use, so a consumer that persists sessions across restarts MUST
+        store the value it receives here -- persisting only the token from the
+        initial sign-in leaves a stale credential on disk after the first
+        renewal. Exceptions raised by the callback are logged and swallowed;
+        a broken persistence layer should not take authentication down with it.
+    """
 
     def __init__(
         self,
@@ -92,6 +106,7 @@ class B2CTokenProvider:
         expires_at: float | None = None,
         policy: str = POLICY_SIGN_IN,
         client_id: str = B2C_CLIENT_ID,
+        on_refresh_token_update: Callable[[str], None] | None = None,
     ) -> None:
         self._session = session
         self._refresh_token = refresh_token
@@ -99,6 +114,7 @@ class B2CTokenProvider:
         self._expires_at = expires_at or 0.0
         self._policy = policy
         self._client_id = client_id
+        self._on_refresh_token_update = on_refresh_token_update
         self._lock = asyncio.Lock()
 
     # -- properties for persisting the session --------------------------
@@ -188,11 +204,24 @@ class B2CTokenProvider:
     async def _token_request(self, data: dict[str, str]) -> None:
         url = f"{self._authority}/oauth2/v2.0/token"
         try:
-            async with self._session.post(url, data=data) as response:
+            async with self._session.post(
+                url, data=data, timeout=ClientTimeout(total=TOKEN_REQUEST_TIMEOUT)
+            ) as response:
                 body: dict[str, Any] = await response.json(content_type=None)
                 if response.status != 200:
                     detail = body.get("error_description") or body.get("error") or "unknown error"
+                    # A 5xx is B2C having a bad moment, not a bad credential;
+                    # only 4xx means re-authentication could help. Conflating
+                    # them turns a transient outage into a reauth prompt.
+                    if response.status >= 500:
+                        raise MarvinConnectionError(
+                            f"Token endpoint unavailable ({response.status}): {detail}"
+                        )
                     raise MarvinAuthError(f"Token request failed ({response.status}): {detail}")
+        except TimeoutError as err:
+            raise MarvinConnectionError(
+                f"Token endpoint timed out after {TOKEN_REQUEST_TIMEOUT}s"
+            ) from err
         except ClientError as err:
             raise MarvinConnectionError(f"Could not reach the token endpoint: {err}") from err
 
@@ -210,7 +239,14 @@ class B2CTokenProvider:
 
         self._access_token = token
         # Refresh tokens rotate on use; keep the old one only if none was sent.
-        self._refresh_token = body.get("refresh_token") or self._refresh_token
+        new_refresh = body.get("refresh_token")
+        if new_refresh and new_refresh != self._refresh_token:
+            self._refresh_token = new_refresh
+            if self._on_refresh_token_update is not None:
+                try:
+                    self._on_refresh_token_update(new_refresh)
+                except Exception:  # persistence must not break auth
+                    _LOGGER.exception("refresh-token persistence callback failed")
         try:
             lifetime = int(body.get("expires_in", 3600))
         except (TypeError, ValueError):

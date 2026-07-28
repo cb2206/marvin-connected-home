@@ -5,10 +5,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from .auth import TokenProvider
-from .const import API_BASE
+from .const import API_BASE, REQUEST_TIMEOUT
 from .exceptions import (
     MarvinAPIError,
     MarvinAuthError,
@@ -33,6 +33,10 @@ class MarvinClient:
         single ``Bearer`` is *also* accepted has not been tested. This defaults
         to the spec-correct single form; set it to ``True`` if the API rejects
         that. See :meth:`async_probe_auth_header`.
+    request_timeout:
+        Total seconds allowed per request. Deliberately short: consumers with a
+        local fallback path (dry contacts) need "the cloud is unreachable" to be
+        a decision made in seconds, not aiohttp's five-minute default.
     """
 
     def __init__(
@@ -42,11 +46,13 @@ class MarvinClient:
         *,
         base_url: str = API_BASE,
         double_bearer: bool = False,
+        request_timeout: float = REQUEST_TIMEOUT,
     ) -> None:
         self._session = session
         self._tokens = token_provider
         self._base = base_url.rstrip("/")
         self._double_bearer = double_bearer
+        self._timeout = ClientTimeout(total=request_timeout)
 
     # -- reads ----------------------------------------------------------
 
@@ -260,7 +266,7 @@ class MarvinClient:
         url = f"{self._base}{path}"
         try:
             async with self._session.request(
-                method, url, headers=await self._headers(), **kwargs
+                method, url, headers=await self._headers(), timeout=self._timeout, **kwargs
             ) as response:
                 text = await response.text()
 
@@ -279,6 +285,10 @@ class MarvinClient:
                         body=text[:500],
                     )
                 return _decode(text)
+        except TimeoutError as err:
+            raise MarvinConnectionError(
+                f"{method} {path} timed out after {self._timeout.total}s"
+            ) from err
         except ClientError as err:
             raise MarvinConnectionError(f"{method} {path} failed: {err}") from err
 

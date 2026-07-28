@@ -25,7 +25,13 @@ import aiohttp
 from marvin_connected_home import B2CTokenProvider, MarvinClient, MarvinRealtime
 
 async with aiohttp.ClientSession() as session:
-    tokens = B2CTokenProvider(session, refresh_token=saved_refresh_token)
+    tokens = B2CTokenProvider(
+        session,
+        refresh_token=saved_refresh_token,
+        # Called on every rotation. Persist what you receive here: the old
+        # refresh token must be assumed single-use.
+        on_refresh_token_update=save_refresh_token,
+    )
     client = MarvinClient(session, tokens)
 
     houses = await client.async_get_houses()
@@ -44,7 +50,17 @@ async with aiohttp.ClientSession() as session:
     await realtime.async_start()
 ```
 
-Persist `tokens.refresh_token` after every renewal — refresh tokens rotate.
+Refresh tokens rotate on every renewal (roughly hourly). The
+`on_refresh_token_update` callback is the intended persistence path — it fires
+on every rotation, so storage never holds a stale credential. Reading
+`tokens.refresh_token` manually after each call still works but is easy to get
+wrong; the callback exists because a consumer that persisted only the
+sign-in-time token was one restart away from a forced re-login.
+
+All requests carry explicit timeouts (15 s REST, 30 s token endpoint), so "the
+cloud is unreachable" surfaces as a `MarvinConnectionError` in seconds rather
+than aiohttp's five-minute default — which matters for consumers that fail over
+to a local control path. Override with `MarvinClient(..., request_timeout=...)`.
 
 ## Status
 
@@ -76,6 +92,10 @@ All of these are handled by this library. They are listed because anyone reading
 **Key casing varies by endpoint.** `GET /assets/{id}` returns `WCBfirmwareVersion`; SignalR returns `wcBfirmwareVersion`. Resolved case-insensitively here.
 
 **`GET /houses/{id}` returns only asset stubs** (`{id, name}`). The full device tree lives at `GET /houses/{id}/assets`; `async_get_house()` fetches both.
+
+**`AssetUpdated` pushes have carried the full asset in every capture — but that is observed, not guaranteed**, and the stub behaviour above proves Marvin sends partial assets in some contexts. `merge_assets()` merges a push over cached state field-preservingly, so a partial push can never flip cached config to unknown. Consumers holding state across pushes should use it instead of replacing wholesale.
+
+**Realtime reconnects forever with exponential backoff.** Individual failures log at debug; ten consecutive failures log one warning (something structural has likely changed). An authentication failure stops the loop instead of retrying — retrying cannot mint a valid token, and the consumer's own auth path will surface the problem.
 
 ## Authentication
 

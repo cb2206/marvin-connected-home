@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import pathlib
 import sys
 from urllib.parse import parse_qs, urlparse
@@ -48,8 +49,12 @@ TOKENS_FILE = pathlib.Path(".marvin-tokens.json")
 
 
 def _write_private(path: pathlib.Path, payload: dict[str, object]) -> None:
-    path.write_text(json.dumps(payload, indent=2))
-    path.chmod(0o600)
+    # Create with 0600 atomically rather than write-then-chmod, which leaves a
+    # window where the file exists world-readable with the secret already in it.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(json.dumps(payload, indent=2))
+    path.chmod(0o600)  # repair pre-existing files created by older versions
 
 
 async def start() -> int:

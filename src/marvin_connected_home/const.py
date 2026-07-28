@@ -42,6 +42,21 @@ B2C_REDIRECT_URI: Final = "aurora://login/verify"
 TOKEN_EXPIRY_MARGIN: Final = 300
 """Refresh this many seconds before nominal expiry."""
 
+# --- Timeouts -----------------------------------------------------------
+#
+# Without explicit timeouts aiohttp's ~5-minute default applies, which is far
+# too slow for consumers that fail over to a local control path when the cloud
+# is unreachable: "the cloud is down" must be a decision made in seconds.
+
+REQUEST_TIMEOUT: Final = 15.0
+"""Total seconds for one REST request, including connect."""
+
+TOKEN_REQUEST_TIMEOUT: Final = 30.0
+"""Token endpoint; B2C is occasionally slow, so more generous than REST."""
+
+NEGOTIATE_TIMEOUT: Final = 15.0
+"""Each SignalR negotiate leg."""
+
 # --- Real-time ----------------------------------------------------------
 
 SIGNALR_HUB: Final = "home"
