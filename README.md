@@ -58,7 +58,7 @@ Persist `tokens.refresh_token` after every renewal — refresh tokens rotate.
 | Firmware update trigger | **Verified** |
 | SignalR real-time | **Verified** |
 | Shade, LED, lock, privacy-glass commands | **Inferred** from app constants — untested |
-| Group commands | Partly — house-wide broadcast verified |
+| Group commands | Partly — house-wide broadcast verified; server-side groups unverified |
 | Reboot / recalibrate | **Not implemented.** Endpoints uncaptured; the methods raise rather than guess |
 
 Verification was done against Modern Automated Casement/Awning windows only. Awaken skylights, Multi-Slide doors and CLiC privacy glass are supported on a best-effort basis via capability flags — if you own that hardware, bug reports are welcome.
@@ -103,6 +103,13 @@ Token handling is pluggable:
 - `TokenProvider` — the protocol the client depends on, so you can implement your own
 
 If Marvin expose the device-authorization pairing their Control4 driver hints at, that would suit headless consumers better and belongs here as a third provider.
+
+## Verification
+
+Validated end to end against a live account: refresh-token renewal, the full
+read surface, config writes, house preferences, asset rename, OTA trigger,
+and SignalR push. `scripts/smoke_test.py` runs that suite read-only against
+your own account and touches no device.
 
 ## Development
 
