@@ -4,24 +4,36 @@ Design note -- why this is pluggable
 ------------------------------------
 Marvin's B2C policy (``B2C_1A_AuroraSignInRegister``) is an interactive
 sign-in/sign-up policy, so the standard flow is authorization-code-with-PKCE
-through a browser. The mobile app's registered ``redirect_uri`` could not be
-recovered from the APK, and we cannot register one of our own against Marvin's
-tenant. That leaves the interactive leg genuinely unsettled.
+through a browser. We cannot register a redirect URI of our own against
+Marvin's tenant, which constrains how the interactive leg can be completed.
 
-Rather than guess, this module separates *obtaining* a token from *using* one:
+What the tenant *does* accept was settled by probing the authorize endpoint,
+which validates ``redirect_uri`` before rendering any sign-in page: besides the
+app's own ``aurora://login/verify``, the registration includes
+``https://jwt.ms``. See :data:`~.const.B2C_REDIRECT_URI`. That is the default
+here, because it is a real page every browser can load -- the user copies the
+address bar instead of reading a ``Location`` header out of DevTools.
+
+This module separates *obtaining* a token from *using* one:
 
 * :class:`TokenProvider` is the only interface the API client depends on.
-* :class:`StaticTokenProvider` makes the library usable today with a token
-  acquired by any means.
-* :class:`B2CTokenProvider` owns refresh -- the part we do know works, since the
-  app requests ``offline_access``.
+* :class:`StaticTokenProvider` makes the library usable with a token acquired
+  by any means.
+* :class:`B2CTokenProvider` owns refresh, and the code exchange.
 * :meth:`B2CTokenProvider.build_authorization_url` supports the interactive leg
-  for whichever redirect the embedding application can actually receive.
+  for whichever registered redirect the embedding application prefers.
 
-If Marvin's API turns out to expose the device-authorization style pairing that
-their Control4 driver appears to use (a verification URL plus a user code), that
-belongs here as a third provider -- it would be the best fit for headless
-consumers.
+Not available, and checked rather than assumed:
+
+* **Device authorization grant** (RFC 8628), which would suit headless
+  consumers best and which Marvin's own Control4 driver appears to offer. Azure
+  AD B2C does not implement it: the policy's OIDC discovery document advertises
+  no ``device_authorization_endpoint``. That driver's verification URL and user
+  code must therefore be Chowmain's own relay service, holding a registration we
+  have no access to.
+* **A loopback redirect**, which would let a consumer capture the code with no
+  copy/paste at all. Every ``http://localhost`` and ``127.0.0.1`` spelling is
+  rejected as unregistered.
 """
 
 from __future__ import annotations
@@ -145,7 +157,13 @@ class B2CTokenProvider:
             "scope": " ".join(B2C_SCOPES),
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
-            "response_mode": "query",
+            # Fragment, not query: a fragment is never sent to the redirect
+            # target's server, so with the default `https://jwt.ms` redirect the
+            # authorization code stays in the user's browser instead of being
+            # handed to Microsoft. The code is single-use and PKCE-bound either
+            # way, but there is no reason to disclose it. B2C confirms fragment
+            # is supported for this policy.
+            "response_mode": "fragment",
         }
         if state:
             query["state"] = state

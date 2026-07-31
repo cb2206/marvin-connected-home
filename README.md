@@ -135,7 +135,7 @@ Azure AD B2C, using the mobile app's public client id (it ships in the APK; Marv
 | Tenant | `marvinwindowsb2c.onmicrosoft.com` |
 | Client id | `0d117826-a605-4d81-999e-ae67e85de895` |
 | Policy | `B2C_1A_AuroraSignInRegister` |
-| Redirect | `aurora://login/verify` |
+| Redirect | `https://jwt.ms` (used here); `aurora://login/verify` is the app's |
 | Scopes | `openid offline_access` |
 | Flow | authorization code + PKCE |
 
@@ -143,7 +143,11 @@ Sign in with `scripts/login.py`, which prints an authorize URL and then redeems 
 
 **The bearer is the `id_token`, not an access token.** Because Marvin requests no resource scope, B2C returns only `id_token` and `refresh_token`. Their app sends the id_token as its bearer — hence a token with `aud=<client_id>` and an `emailAddress` claim — so this library does the same. Worth knowing that this is unusual: id_tokens are meant to identify a user to a client, not to authorise API calls. If Marvin ever require a properly-audienced access token, this breaks.
 
-**The redirect is a custom URI scheme**, so no web server can receive it and new redirects cannot be registered against Marvin's tenant. Desktop and headless consumers have to collect the code by hand — Chrome keeps the failed `aurora://` URL in the address bar; Safari discards it, in which case read the `Location` header of the final 302 from DevTools with *Preserve log* enabled.
+**New redirects cannot be registered against Marvin's tenant**, so a consumer has to use one that already is. The app's own `aurora://login/verify` is a custom URI scheme no browser can open (and Safari discards outright), but probing the authorize endpoint — which validates `redirect_uri` before rendering any sign-in page, answering `AADB2C90006` when it is unregistered — shows **`https://jwt.ms` is also registered**. That is Microsoft's token-inspection page, almost certainly a leftover from the Azure portal's "Run user flow" default, and it is what this library defaults to: a real page in every browser, so the code is just in the address bar.
+
+The authorize URL asks for `response_mode=fragment`, which keeps the code out of jwt.ms's server logs — fragments are never sent to the server.
+
+Confirmed **not** registered, so not available: every `http://localhost` and `127.0.0.1` spelling (a loopback listener would remove the paste entirely), `https://<tenant>.b2clogin.com/oauth2/nativeclient`, `msal<client_id>://auth`, `urn:ietf:wg:oauth:2.0:oob`, and `https://my.home-assistant.io/redirect/oauth`.
 
 Token handling is pluggable:
 
@@ -151,7 +155,7 @@ Token handling is pluggable:
 - `StaticTokenProvider` — bring your own token, for testing
 - `TokenProvider` — the protocol the client depends on, so you can implement your own
 
-If Marvin expose the device-authorization pairing their Control4 driver hints at, that would suit headless consumers better and belongs here as a third provider.
+**There is no device-authorization grant to use.** It would suit headless consumers best, and Marvin's Control4 driver appears to offer one, but Azure AD B2C does not implement RFC 8628 — the policy's OIDC discovery document advertises no `device_authorization_endpoint`. That driver's verification URL and user code must be Chowmain's own relay service, holding a registration nobody else can use.
 
 ## Verification
 

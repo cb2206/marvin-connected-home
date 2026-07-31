@@ -1,30 +1,30 @@
 #!/usr/bin/env python3
 """Interactive sign-in, producing a refresh token.
 
-Marvin's B2C app registers ``aurora://login/verify`` as its redirect -- a custom
-scheme no web server can receive, and new redirects cannot be registered against
-their tenant. So the authorization code is collected by hand, in two steps.
+New redirects cannot be registered against Marvin's tenant, so the
+authorization code is collected by hand, in two steps.
 
 Step 1 -- get the sign-in URL::
 
     python scripts/login.py
 
-Step 2 -- sign in, then redeem the redirect you were sent to::
+Step 2 -- sign in, then redeem the address you land on::
 
-    python scripts/login.py --redirect 'aurora://login/verify?code=...'
+    python scripts/login.py --redirect 'https://jwt.ms#code=...'
 
 The PKCE verifier is held in .marvin-pkce.json between the two steps, so this
 never depends on interactive stdin (pasting a long URL at an ``input()`` prompt
 is unreliable in some terminals).
 
-Recovering the redirect URL: after signing in, the browser will fail to open
-``aurora://...``. Chrome keeps the failed URL in the address bar; Safari discards
-it. If your browser hides it, open DevTools, tick *Preserve log* on the Network
-tab, and read the ``Location`` header of the final 302 from ``b2clogin.com``.
+Recovering the redirect URL is the easy part: the flow redirects to
+``https://jwt.ms``, a real Microsoft page that loads in any browser, so the
+address bar holds the URL. The page may report that it found no token -- that
+is expected, since this is a code flow rather than an implicit one.
 
 PKCE means the code alone is useless to anyone who intercepts it -- only the
-verifier stored locally can redeem it. Tokens are written to
-.marvin-tokens.json (mode 0600) and never printed.
+verifier stored locally can redeem it. The authorize URL also asks for
+``response_mode=fragment``, so the code never reaches jwt.ms's server at all.
+Tokens are written to .marvin-tokens.json (mode 0600) and never printed.
 """
 
 from __future__ import annotations
@@ -65,13 +65,13 @@ async def start() -> int:
         )
     _write_private(PKCE_FILE, {"verifier": verifier})
 
-    print("\n1. Open this URL in Chrome and sign in:\n")
+    print("\n1. Open this URL in your browser and sign in:\n")
     print(url)
     print(
-        f"\n2. The browser will fail to open '{B2C_REDIRECT_URI}?code=...'. That is"
-        "\n   expected. Copy the full URL from the address bar.\n"
+        f"\n2. You will land on {B2C_REDIRECT_URI}. It may say it found no token --"
+        "\n   that is expected. Copy the whole address from the address bar.\n"
         "\n3. Then run:\n"
-        "\n   python scripts/login.py --redirect '<paste the URL here>'\n"
+        "\n   python scripts/login.py --redirect '<paste the address here>'\n"
     )
     return 0
 
@@ -130,13 +130,19 @@ async def redeem(redirect: str) -> int:
 
 
 def _extract_code(value: str) -> str | None:
-    """Accept a full redirect URL, a bare query string, or just the code."""
+    """Accept a full redirect URL, a bare query string, or just the code.
+
+    Reads the fragment as well as the query: the authorize call asks for
+    ``response_mode=fragment``, so the redirect looks like
+    ``https://jwt.ms#code=...``.
+    """
     value = value.strip().strip("'\"")
     if not value:
         return None
     if "=" not in value:
         return value
-    query = parse_qs(urlparse(value).query or value.lstrip("?"))
+    parsed = urlparse(value)
+    query = parse_qs(parsed.fragment or parsed.query or value.lstrip("#?"))
     found = query.get("code")
     return found[0] if found else None
 
@@ -145,7 +151,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--redirect",
-        help="the aurora://login/verify?code=... URL you were redirected to",
+        help="the https://jwt.ms#code=... address you were redirected to",
     )
     args = parser.parse_args()
     return asyncio.run(redeem(args.redirect) if args.redirect else start())

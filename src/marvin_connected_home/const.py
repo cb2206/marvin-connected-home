@@ -33,11 +33,32 @@ POLICY_PROFILE_EDIT: Final = "B2C_1A_AuroraProfileEdit"
 #: to the client itself, and that is the token the API accepts.
 B2C_SCOPES: Final = ("openid", "offline_access")
 
-#: The app's registered redirect. A custom scheme, so it cannot be received by
-#: a web server; a consumer must either intercept it (mobile) or have the user
-#: paste the resulting URL back (desktop, Home Assistant). New redirect URIs
-#: cannot be registered against Marvin's tenant.
-B2C_REDIRECT_URI: Final = "aurora://login/verify"
+#: The app's own registered redirect. A custom scheme, so only the mobile app
+#: can receive it: a browser asked to follow it shows "this site can't be
+#: reached", and Safari discards the address entirely.
+B2C_REDIRECT_APP: Final = "aurora://login/verify"
+
+#: The redirect this library uses for the interactive leg.
+#:
+#: ``https://jwt.ms`` is Microsoft's own token-inspection page, and probing the
+#: authorize endpoint shows Marvin's client registration **accepts it** -- B2C
+#: validates ``redirect_uri`` before rendering the sign-in page and answers
+#: ``AADB2C90006`` for anything unregistered, so the registration can be
+#: enumerated without credentials. It is almost certainly a leftover from the
+#: portal's "Run user flow" default, but it is registered, and that makes it
+#: enormously better to redirect to than a custom scheme:
+#:
+#: * it is a **real page that loads**, in every browser, so the address bar
+#:   keeps the URL -- no DevTools, and Safari works;
+#: * it is served by Microsoft, static and client-side only.
+#:
+#: New redirect URIs still cannot be registered against Marvin's tenant, so a
+#: loopback listener (which would remove the copy/paste entirely) is not an
+#: option: every ``http://localhost*`` and ``127.0.0.1`` spelling is rejected.
+#: Verified rejected alongside them: the MSAL conventions
+#: (``https://<tenant>.b2clogin.com/oauth2/nativeclient``, ``msal<client>://``,
+#: ``urn:ietf:wg:oauth:2.0:oob``) and ``https://my.home-assistant.io``.
+B2C_REDIRECT_URI: Final = "https://jwt.ms"
 
 TOKEN_EXPIRY_MARGIN: Final = 300
 """Refresh this many seconds before nominal expiry."""
