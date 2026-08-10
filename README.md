@@ -1,5 +1,7 @@
 # marvin-connected-home
 
+If you find marvin-connected-home useful, consider donating: [![Donate](https://img.shields.io/badge/Donate-PayPal-blue.svg)](https://paypal.me/cb2206)
+
 Async Python client for the [Marvin Connected Home](https://www.marvin.com/solutions/connected-home) cloud API — automated windows, skylights, doors and privacy glass.
 
 **Unofficial.** Marvin publishes no public API. Everything here was reverse-engineered from the Marvin Home Android app. Marvin has already re-platformed this service once (Google Cloud IoT Core → Azure), so it can change without notice.
