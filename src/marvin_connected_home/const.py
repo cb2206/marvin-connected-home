@@ -112,7 +112,11 @@ def denull(value: object) -> object | None:
     if isinstance(value, (int, float)):
         if value == SENTINEL_INT:
             return None
-        if float(value) <= _SENTINEL_DOUBLE_THRESHOLD:
+        try:
+            magnitude = float(value)
+        except OverflowError:  # an int beyond float range is garbage, not data
+            return None
+        if magnitude <= _SENTINEL_DOUBLE_THRESHOLD:
             return None
         return value
     if isinstance(value, str) and value in SENTINEL_STRINGS:

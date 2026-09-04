@@ -13,3 +13,4 @@ htmlcov/
 # never commit captures - they contain live bearer tokens
 *.mitm
 .marvin-tokens.json
+.marvin-pkce.json

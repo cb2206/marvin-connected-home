@@ -7,6 +7,7 @@ to aiohttp internals.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -16,12 +17,12 @@ from marvin_connected_home.exceptions import MarvinAuthError, MarvinConnectionEr
 
 
 class _FakeResponse:
-    def __init__(self, status: int, payload: dict[str, Any]) -> None:
+    def __init__(self, status: int, payload: dict[str, Any] | str) -> None:
         self.status = status
         self._payload = payload
 
-    async def json(self, content_type: str | None = None) -> dict[str, Any]:
-        return self._payload
+    async def text(self) -> str:
+        return self._payload if isinstance(self._payload, str) else json.dumps(self._payload)
 
     async def __aenter__(self) -> _FakeResponse:
         return self
@@ -33,7 +34,7 @@ class _FakeResponse:
 class _FakeSession:
     """Answers every POST with a canned token response."""
 
-    def __init__(self, status: int, payload: dict[str, Any]) -> None:
+    def __init__(self, status: int, payload: dict[str, Any] | str) -> None:
         self._response = _FakeResponse(status, payload)
         self.requests: list[dict[str, Any]] = []
 
@@ -44,7 +45,7 @@ class _FakeSession:
 
 def _provider(
     status: int = 200,
-    payload: dict[str, Any] | None = None,
+    payload: dict[str, Any] | str | None = None,
     **kwargs: Any,
 ) -> B2CTokenProvider:
     session = _FakeSession(
@@ -113,6 +114,57 @@ class TestErrorClassification:
         with pytest.raises(MarvinConnectionError):
             await provider.async_refresh()
 
+    async def test_429_is_connection_error(self) -> None:
+        # B2C asking for patience is not a bad credential; a reauth prompt
+        # here would be pure harm.
+        provider = _provider(status=429, payload={"error": "too many requests"})
+        with pytest.raises(MarvinConnectionError):
+            await provider.async_refresh()
+
+    @pytest.mark.parametrize("status", [200, 400, 502])
+    async def test_non_json_body_is_connection_error(self, status: int) -> None:
+        # An HTML error page from a front door says nothing about the
+        # credential -- and must not escape as a bare JSONDecodeError either.
+        provider = _provider(status=status, payload="<html>502 Bad Gateway</html>")
+        with pytest.raises(MarvinConnectionError):
+            await provider.async_refresh()
+
+    async def test_empty_body_is_connection_error(self) -> None:
+        provider = _provider(status=502, payload="")
+        with pytest.raises(MarvinConnectionError):
+            await provider.async_refresh()
+
     async def test_access_token_is_served_after_refresh(self) -> None:
         provider = _provider()
         assert await provider.async_get_access_token() == "at-1"
+
+
+class TestRejectedToken:
+    """A 401 on a cached token should cost one refresh, not a sign-in."""
+
+    async def test_rejected_token_forces_refresh(self) -> None:
+        provider = _provider()
+        first = await provider.async_get_access_token()
+        session: Any = provider._session
+        before = len(session.requests)
+        assert await provider.async_get_access_token(rejected=first) == "at-1"
+        assert len(session.requests) == before + 1
+
+    async def test_already_rotated_token_is_not_refreshed_again(self) -> None:
+        # Two callers get 401 on the same token. The first refreshes; the
+        # second must receive the new token without a second round trip.
+        provider = _provider()
+        old = await provider.async_get_access_token()
+        provider._access_token = "at-2"  # simulate the first caller's refresh
+        session: Any = provider._session
+        before = len(session.requests)
+        assert await provider.async_get_access_token(rejected=old) == "at-2"
+        assert len(session.requests) == before
+
+    async def test_unrelated_rejection_does_not_refresh(self) -> None:
+        provider = _provider()
+        await provider.async_get_access_token()
+        session: Any = provider._session
+        before = len(session.requests)
+        await provider.async_get_access_token(rejected="some-other-token")
+        assert len(session.requests) == before

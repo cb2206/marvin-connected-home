@@ -16,12 +16,13 @@ import pytest
 from marvin_connected_home.client import MarvinClient
 from marvin_connected_home.exceptions import MarvinAPIError
 
-DEVICE = "eval3-0209D0F62061E49DA80139"
+DEVICE = "eval3-0123456789ABCDEF01234567"
 
 
 class _FakeResponse:
     def __init__(self, status: int, text: str) -> None:
         self.status = status
+        self.headers: dict[str, str] = {}
         self._text = text
 
     async def text(self) -> str:
@@ -45,7 +46,7 @@ class _FakeSession:
 
 
 class _FakeTokens:
-    async def async_get_access_token(self) -> str:
+    async def async_get_access_token(self, *, rejected: str | None = None) -> str:
         return "jwt"
 
 

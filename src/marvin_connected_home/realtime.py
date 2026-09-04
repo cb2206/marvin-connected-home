@@ -24,11 +24,20 @@ import asyncio
 import contextlib
 import json
 import logging
+import random
+import time
 from collections.abc import Awaitable, Callable, Iterator
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlencode, urlparse, urlunparse
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType
+from aiohttp import (
+    ClientError,
+    ClientSession,
+    ClientTimeout,
+    ClientWebSocketResponse,
+    WSMsgType,
+    WSServerHandshakeError,
+)
 
 from .auth import TokenProvider
 from .const import API_BASE, NEGOTIATE_TIMEOUT
@@ -46,12 +55,19 @@ logged at debug. This many *consecutive* failures suggests something structural
 -- a protocol change on Marvin's side, a broken network path -- and is worth one
 visible warning, after which the loop keeps retrying quietly."""
 
+MIN_STABLE_SECONDS = 30.0
+"""A connection that lived shorter than this before the server dropped it is
+counted as a failure, so the backoff still grows. Without this a hub that
+accepts the socket and closes it at once -- a protocol change, a quota --
+would be reconnected to every two seconds, forever, with no warning."""
+
 _HANDSHAKE = json.dumps({"protocol": "json", "version": 1}) + RECORD_SEPARATOR
 _PING = json.dumps({"type": 6}) + RECORD_SEPARATOR
 
 AssetCallback = Callable[[Asset], Awaitable[None] | None]
 HouseCallback = Callable[[House], Awaitable[None] | None]
 RawCallback = Callable[[str, list[Any]], Awaitable[None] | None]
+ConnectionCallback = Callable[[bool], Awaitable[None] | None]
 
 
 class MarvinRealtime:
@@ -74,8 +90,29 @@ class MarvinRealtime:
         self._asset_callbacks: list[AssetCallback] = []
         self._house_callbacks: list[HouseCallback] = []
         self._raw_callbacks: list[RawCallback] = []
+        self._connection_callbacks: list[ConnectionCallback] = []
         self._task: asyncio.Task[None] | None = None
         self._closing = False
+        self._connected = False
+        self._connected_at: float | None = None
+
+    # -- state ----------------------------------------------------------
+
+    @property
+    def connected(self) -> bool:
+        """True while a hub connection is up and past its handshake."""
+        return self._connected
+
+    @property
+    def running(self) -> bool:
+        """True while the reconnect loop is alive.
+
+        False after :meth:`async_stop`, and after the loop gave up on an
+        authentication failure -- the one case it does not retry. A consumer
+        that later recovers its credentials should check this and call
+        :meth:`async_start` again.
+        """
+        return self._task is not None and not self._task.done()
 
     # -- subscription ---------------------------------------------------
 
@@ -103,6 +140,21 @@ class MarvinRealtime:
         def _remove() -> None:
             with contextlib.suppress(ValueError):
                 self._house_callbacks.remove(callback)
+
+        return _remove
+
+    def on_connection_change(self, callback: ConnectionCallback) -> Callable[[], None]:
+        """Register a callback for hub connect/disconnect. Returns an unsubscribe.
+
+        Called with ``True`` once the handshake completes and ``False`` when
+        the connection ends for any reason. Lets a consumer that also polls
+        tighten its interval while push is down.
+        """
+        self._connection_callbacks.append(callback)
+
+        def _remove() -> None:
+            with contextlib.suppress(ValueError):
+                self._connection_callbacks.remove(callback)
 
         return _remove
 
@@ -149,10 +201,9 @@ class MarvinRealtime:
         delay = self._reconnect_base
         failures = 0
         while not self._stop_requested():
+            self._connected_at = None
             try:
                 await self._connect_once()
-                delay = self._reconnect_base
-                failures = 0
             except asyncio.CancelledError:
                 raise
             except MarvinAuthError as err:
@@ -163,18 +214,24 @@ class MarvinRealtime:
                 return
             except Exception as err:  # must never kill the reconnect loop
                 failures += 1
-                if failures == FAILURES_BEFORE_WARNING:
-                    _LOGGER.warning(
-                        "Realtime connection has failed %d times in a row (last: %s); "
-                        "still retrying, but state updates are falling back to polling",
-                        failures,
-                        err,
-                    )
+                _log_failure(failures, err, delay)
+            else:
+                lived = (
+                    time.monotonic() - self._connected_at
+                    if self._connected_at is not None
+                    else 0.0
+                )
+                if lived >= MIN_STABLE_SECONDS:
+                    delay = self._reconnect_base
+                    failures = 0
                 else:
-                    _LOGGER.debug("Realtime connection ended (%s); retrying in %.0fs", err, delay)
+                    failures += 1
+                    _log_failure(failures, f"closed after {lived:.0f}s", delay)
             if self._stop_requested():
                 return
-            await asyncio.sleep(delay)
+            # Jitter so a fleet of consumers restarting after the same outage
+            # does not reconnect in lockstep.
+            await asyncio.sleep(delay * random.uniform(0.8, 1.2))
             delay = min(delay * 2, self._reconnect_max)
 
     # -- connection -----------------------------------------------------
@@ -232,61 +289,135 @@ class MarvinRealtime:
         connection_token = await self._connection_token(hub_url, hub_token)
 
         parsed = urlparse(hub_url)
-        scheme = "wss" if parsed.scheme == "https" else "ws"
+        if parsed.scheme != "https":
+            # The hub bearer goes in a header on this socket; never let a
+            # tampered negotiate answer downgrade that to cleartext.
+            raise MarvinAPIError(f"Refusing non-TLS hub URL scheme {parsed.scheme!r}")
         query = f"{parsed.query}&" if parsed.query else ""
         ws_url = urlunparse(
-            parsed._replace(
-                scheme=scheme, query=query + urlencode({"id": connection_token})
-            )
+            parsed._replace(scheme="wss", query=query + urlencode({"id": connection_token}))
         )
 
-        async with self._session.ws_connect(
-            ws_url, headers={"Authorization": f"Bearer {hub_token}"}, heartbeat=30
-        ) as ws:
-            await ws.send_str(_HANDSHAKE)
+        # The upgrade and the handshake get the same bound as every other leg;
+        # without one they inherit aiohttp's five-minute default, the one
+        # place in this library that would.
+        try:
+            async with asyncio.timeout(NEGOTIATE_TIMEOUT):
+                ws = await self._session.ws_connect(
+                    ws_url, headers={"Authorization": f"Bearer {hub_token}"}, heartbeat=30
+                )
+        except WSServerHandshakeError as err:
+            # Its message carries the URL, connection token included; keep
+            # only the status.
+            raise MarvinConnectionError(
+                f"WebSocket upgrade rejected with {err.status}"
+            ) from err
+        except TimeoutError as err:
+            raise MarvinConnectionError("WebSocket upgrade timed out") from err
+
+        try:
+            async with asyncio.timeout(NEGOTIATE_TIMEOUT):
+                await ws.send_str(_HANDSHAKE)
+                pending = await self._await_handshake(ws)
+            self._connected_at = time.monotonic()
+            await self._set_connected(True)
             _LOGGER.debug("SignalR connected")
 
+            for frame in pending:
+                if not await self._handle_frame(frame, ws):
+                    return
             async for message in ws:
                 if message.type is WSMsgType.TEXT:
                     for frame in message.data.split(RECORD_SEPARATOR):
-                        if frame:
-                            await self._handle_frame(frame, ws)
+                        if frame and not await self._handle_frame(frame, ws):
+                            return
                 elif message.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
                     break
+        except TimeoutError as err:
+            raise MarvinConnectionError("SignalR handshake timed out") from err
+        finally:
+            await self._set_connected(False)
+            await ws.close()
 
-    async def _handle_frame(self, frame: str, ws: Any) -> None:
+    async def _await_handshake(self, ws: ClientWebSocketResponse) -> list[str]:
+        """Read the handshake reply; return any frames that followed it.
+
+        The reply is ``{}`` on success or ``{"error": "..."}`` when the hub
+        rejects the protocol. Treating a rejection as a normal close would
+        reconnect to the same answer every time.
+        """
+        async for message in ws:
+            if message.type is not WSMsgType.TEXT:
+                break
+            frames = [frame for frame in message.data.split(RECORD_SEPARATOR) if frame]
+            if not frames:
+                continue
+            try:
+                reply = json.loads(frames[0])
+            except ValueError as err:
+                raise MarvinAPIError("SignalR handshake reply was not JSON") from err
+            if isinstance(reply, dict) and reply.get("error"):
+                raise MarvinAPIError(f"SignalR handshake rejected: {reply['error']}")
+            return frames[1:]
+        raise MarvinConnectionError("Hub closed the socket before answering the handshake")
+
+    async def _set_connected(self, connected: bool) -> None:
+        if self._connected == connected:
+            return
+        self._connected = connected
+        for callback in list(self._connection_callbacks):
+            await _dispatch(callback, connected)
+
+    async def _handle_frame(self, frame: str, ws: ClientWebSocketResponse) -> bool:
+        """Process one hub frame. Returns False when the server is closing."""
         try:
             payload = json.loads(frame)
         except ValueError:
             _LOGGER.debug("Ignoring non-JSON frame")
-            return
+            return True
         if not isinstance(payload, dict):
-            return
+            return True
 
         kind = payload.get("type")
         if kind == 6:  # ping
             await ws.send_str(_PING)
-            return
+            return True
         if kind == 7:  # close
             _LOGGER.debug("Server closed the hub connection: %s", payload.get("error"))
-            return
+            return False
         if kind != 1:  # only invocations carry state
-            return
+            return True
 
         target = payload.get("target") or ""
         arguments = payload.get("arguments") or []
 
         for raw_callback in list(self._raw_callbacks):
-            await _maybe_await(raw_callback(target, arguments))
+            await _dispatch(raw_callback, target, arguments)
 
+        # A consumer's bug, or one asset the parser chokes on, must cost that
+        # one update -- not the socket. Everything below is isolated so a
+        # persistent bad payload cannot turn into a reconnect storm.
         if target == "AssetUpdated":
-            for asset in _parse_assets(arguments):
+            for asset in _parse_safely(_parse_assets, arguments):
                 for callback in list(self._asset_callbacks):
-                    await _maybe_await(callback(asset))
+                    await _dispatch(callback, asset)
         elif target == "PreferencesUpdated":
-            for house in _parse_houses(arguments):
+            for house in _parse_safely(_parse_houses, arguments):
                 for house_callback in list(self._house_callbacks):
-                    await _maybe_await(house_callback(house))
+                    await _dispatch(house_callback, house)
+        return True
+
+
+def _log_failure(failures: int, err: object, delay: float) -> None:
+    if failures == FAILURES_BEFORE_WARNING:
+        _LOGGER.warning(
+            "Realtime connection has failed %d times in a row (last: %s); "
+            "still retrying, but state updates are falling back to polling",
+            failures,
+            err,
+        )
+    else:
+        _LOGGER.debug("Realtime connection ended (%s); retrying in %.0fs", err, delay)
 
 
 def _records(arguments: list[Any]) -> Iterator[dict[str, Any]]:
@@ -330,7 +461,25 @@ def _parse_houses(arguments: list[Any]) -> list[House]:
     return [House.parse(record, assets=[]) for record in _records(arguments)]
 
 
-async def _maybe_await(result: Any) -> None:
-    if asyncio.iscoroutine(result):
-        await result
+_T = TypeVar("_T")
+
+
+def _parse_safely(parser: Callable[[list[Any]], list[_T]], arguments: list[Any]) -> list[_T]:
+    try:
+        return parser(arguments)
+    except Exception:  # a bad payload costs one update, not the connection
+        _LOGGER.exception("Could not parse a hub payload; ignoring it")
+        return []
+
+
+async def _dispatch(callback: Callable[..., Awaitable[None] | None], *args: Any) -> None:
+    """Invoke a consumer callback, containing whatever it raises."""
+    try:
+        result = callback(*args)
+        if asyncio.iscoroutine(result):
+            await result
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _LOGGER.exception("Realtime callback %r raised; ignoring", callback)
 

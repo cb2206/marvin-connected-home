@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import random
 from typing import Any
+from urllib.parse import quote
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientConnectionError, ClientError, ClientSession, ClientTimeout
 
 from .auth import TokenProvider
 from .const import API_BASE, REQUEST_TIMEOUT
@@ -82,8 +85,9 @@ class MarvinClient:
         return await self._request("GET", "/users")
 
     async def async_get_houses(self) -> list[dict[str, Any]]:
+        """The account's houses, as raw records with the envelope removed."""
         payload = await self._request("GET", "/houses")
-        return _as_list(payload)
+        return _records(payload)
 
     async def async_get_house(self, house_id: str, *, with_assets: bool = True) -> House:
         """Fetch a house.
@@ -94,7 +98,7 @@ class MarvinClient:
         ``with_assets=False`` to skip that second call when only house-level
         data is wanted.
         """
-        payload = await self._request("GET", f"/houses/{house_id}")
+        payload = await self._request("GET", f"/houses/{_seg(house_id)}")
         records = _records(payload)
         if not records:
             raise MarvinAPIError(f"No house data returned for {house_id}")
@@ -103,7 +107,7 @@ class MarvinClient:
 
     async def async_get_assets(self, house_id: str) -> list[dict[str, Any]]:
         """Full asset records, including nested devices and their state."""
-        payload = await self._request("GET", f"/houses/{house_id}/assets")
+        payload = await self._request("GET", f"/houses/{_seg(house_id)}/assets")
         return _records(payload)
 
     async def async_get_asset_state(self, asset_id: str) -> dict[str, Any]:
@@ -113,21 +117,21 @@ class MarvinClient:
         (``WCBfirmwareVersion`` rather than ``wcBfirmwareVersion``); the model
         layer resolves that case-insensitively.
         """
-        return await self._request("GET", f"/assets/{asset_id}")
+        return await self._request("GET", f"/assets/{_seg(asset_id)}")
 
     async def async_get_defaults(self) -> dict[str, Any]:
         """Server-side defaults. Believed to carry unit preferences, unconfirmed."""
         return await self._request("GET", "/defaults")
 
     async def async_get_config(self, asset_id: str) -> dict[str, Any]:
-        return await self._request("GET", f"/requestconfig/{asset_id}")
+        return await self._request("GET", f"/requestconfig/{_seg(asset_id)}")
 
     async def async_get_request_status(self, target_id: str) -> dict[str, Any]:
         """Poll the result of an async command or config write.
 
         Accepts an asset id or a house id.
         """
-        return await self._request("GET", f"/requeststatus/{target_id}")
+        return await self._request("GET", f"/requeststatus/{_seg(target_id)}")
 
     # -- commands -------------------------------------------------------
 
@@ -143,7 +147,7 @@ class MarvinClient:
         failures = [
             item
             for item in _as_list(payload.get("response"))
-            if isinstance(item, dict) and int(item.get("code", 200)) >= 400
+            if isinstance(item, dict) and _status_code(item.get("code")) >= 400
         ]
         if failures:
             detail = "; ".join(
@@ -194,7 +198,7 @@ class MarvinClient:
         """
         encoded = ("true" if value else "false") if isinstance(value, bool) else str(value)
         await self._request(
-            "POST", f"/setconfig/{asset_id}", json={"key": key, "value": encoded}
+            "POST", f"/setconfig/{_seg(asset_id)}", json={"key": key, "value": encoded}
         )
 
     async def async_set_contact_position(self, asset_id: str, index: int, percent: int) -> None:
@@ -216,7 +220,7 @@ class MarvinClient:
         """Rename an asset. ``asset_type`` is required by the API."""
         await self._request(
             "PUT",
-            f"/houses/{house_id}/assets/{asset_id}",
+            f"/houses/{_seg(house_id)}/assets/{_seg(asset_id)}",
             json={"assetName": name, "assetType": asset_type},
         )
 
@@ -240,7 +244,7 @@ class MarvinClient:
             raise ValueError("no preferences given")
         await self._request(
             "POST",
-            f"/houses/{house_id}/preferences",
+            f"/houses/{_seg(house_id)}/preferences",
             json={PREFERENCE_WRITE_KEYS.get(key, key): value for key, value in preferences.items()},
         )
 
@@ -257,7 +261,7 @@ class MarvinClient:
 
     async def async_perform_ota(self, device_id: str) -> None:
         """Trigger a firmware update check."""
-        await self._request("POST", f"/devices/performota/{device_id}", json={})
+        await self._request("POST", f"/devices/performota/{_seg(device_id)}", json={})
 
     async def async_reboot_device(self, device_id: str) -> None:
         """Reboot the on-window controller.
@@ -269,7 +273,7 @@ class MarvinClient:
 
         Does not move the sash.
         """
-        await self._request("POST", f"/devices/gen2/reset/reboot/{device_id}", json={})
+        await self._request("POST", f"/devices/gen2/reset/reboot/{_seg(device_id)}", json={})
 
     async def async_recalibrate_device(self, device_id: str) -> None:
         """Run the sash calibration routine.
@@ -282,7 +286,7 @@ class MarvinClient:
         Fire-and-forget, like :meth:`async_reboot_device`. The endpoint is spelled
         ``calibrate`` even though the app labels the control *Recalibrate*.
         """
-        await self._request("POST", f"/devices/gen2/activate/calibrate/{device_id}", json={})
+        await self._request("POST", f"/devices/gen2/activate/calibrate/{_seg(device_id)}", json={})
 
     # -- diagnostics ----------------------------------------------------
 
@@ -306,40 +310,114 @@ class MarvinClient:
 
     # -- plumbing -------------------------------------------------------
 
-    async def _headers(self) -> dict[str, str]:
-        token = await self._tokens.async_get_access_token()
+    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        """One API call, with the two recoveries worth attempting in-line.
+
+        * A **401** gets exactly one forced token refresh and retry. Access
+          tokens are cached until shortly before their nominal expiry, and B2C
+          can invalidate one early; without this, that costs the user a full
+          interactive sign-in when a silent refresh would have done.
+        * A **transient** failure -- 429, 502/503/504, a dropped connection --
+          gets one short-delay retry. Every write in this API is idempotent
+          (absolute positions, key/value config, whole preferences), so a
+          repeat cannot double-apply anything. Timeouts are *not* retried: one
+          has already cost :data:`REQUEST_TIMEOUT` seconds, and consumers with
+          a local fallback need "the cloud is down" decided quickly.
+
+        What the transport could not deliver becomes :class:`MarvinConnectionError`,
+        whether that was a socket error or a 5xx from Marvin's front door: both
+        mean "try the other path", and a consumer that must decide whether to
+        fall back needs them under one type.
+        """
+        url = f"{self._base}{path}"
+        rejected: str | None = None
+        retried = False
+        while True:
+            token = await self._tokens.async_get_access_token(rejected=rejected)
+            headers = self._headers_for(token)
+            try:
+                async with self._session.request(
+                    method, url, headers=headers, timeout=self._timeout, **kwargs
+                ) as response:
+                    status = response.status
+                    retry_after = response.headers.get("Retry-After")
+                    text = await response.text()
+            except TimeoutError as err:
+                raise MarvinConnectionError(
+                    f"{method} {path} timed out after {self._timeout.total}s"
+                ) from err
+            except ClientConnectionError as err:
+                if not retried:
+                    retried = True
+                    await asyncio.sleep(_retry_delay(None))
+                    continue
+                raise MarvinConnectionError(f"{method} {path} failed: {err}") from err
+            except ClientError as err:
+                raise MarvinConnectionError(f"{method} {path} failed: {err}") from err
+
+            if status == 401 and rejected is None:
+                rejected = token
+                continue
+            if status in _TRANSIENT_STATUSES and not retried:
+                retried = True
+                await asyncio.sleep(_retry_delay(retry_after))
+                continue
+            break
+
+        if status == 401:
+            raise MarvinAuthError(f"{method} {path} returned 401 after a token refresh")
+        if status == 403:
+            # 403 with a body usually means "role may not do this", which
+            # re-authenticating will not fix.
+            raise MarvinPermissionError(f"{method} {path} refused for this account's role")
+        if status in _TRANSIENT_STATUSES or status >= 500:
+            raise MarvinConnectionError(f"{method} {path} failed with {status}")
+        if status >= 400:
+            raise MarvinAPIError(
+                f"{method} {path} failed with {status}", status=status, body=text[:500]
+            )
+        return _decode(text)
+
+    def _headers_for(self, token: str) -> dict[str, str]:
         prefix = "Bearer Bearer" if self._double_bearer else "Bearer"
         return {"Authorization": f"{prefix} {token}", "Accept": "application/json"}
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        url = f"{self._base}{path}"
-        try:
-            async with self._session.request(
-                method, url, headers=await self._headers(), timeout=self._timeout, **kwargs
-            ) as response:
-                text = await response.text()
 
-                if response.status in (401, 403):
-                    # 403 with a body usually means "role may not do this",
-                    # which re-authenticating will not fix.
-                    if response.status == 403:
-                        raise MarvinPermissionError(
-                            f"{method} {path} refused for this account's role"
-                        )
-                    raise MarvinAuthError(f"{method} {path} returned 401")
-                if response.status >= 400:
-                    raise MarvinAPIError(
-                        f"{method} {path} failed with {response.status}",
-                        status=response.status,
-                        body=text[:500],
-                    )
-                return _decode(text)
-        except TimeoutError as err:
-            raise MarvinConnectionError(
-                f"{method} {path} timed out after {self._timeout.total}s"
-            ) from err
-        except ClientError as err:
-            raise MarvinConnectionError(f"{method} {path} failed: {err}") from err
+_TRANSIENT_STATUSES = frozenset({408, 429, 502, 503, 504})
+"""Statuses that describe the moment rather than the request."""
+
+_RETRY_DELAY = 1.0
+"""Seconds before the single retry, absent a usable ``Retry-After``."""
+
+_RETRY_DELAY_MAX = 5.0
+"""Cap on honouring ``Retry-After``; beyond this the caller should decide."""
+
+
+def _retry_delay(retry_after: str | None) -> float:
+    """Delay before the retry: ``Retry-After`` if sane, else a jittered second."""
+    if retry_after:
+        try:
+            return min(max(float(retry_after), 0.0), _RETRY_DELAY_MAX)
+        except ValueError:
+            pass  # an HTTP-date; not worth parsing for a one-shot retry
+    return _RETRY_DELAY * random.uniform(0.8, 1.2)
+
+
+def _seg(value: str) -> str:
+    """Quote an id for use as one path segment."""
+    return quote(str(value), safe="")
+
+
+def _status_code(value: Any) -> int:
+    """A per-command result code, treating anything unparseable as success.
+
+    The transport already answered 200; a code we cannot read is not evidence
+    of failure, and raising on it would turn an accepted command into an error.
+    """
+    try:
+        return int(value) if value is not None else 200
+    except (TypeError, ValueError):
+        return 200
 
 
 _MAX_JSON_NESTING = 3

@@ -37,7 +37,7 @@ async with aiohttp.ClientSession() as session:
     client = MarvinClient(session, tokens)
 
     houses = await client.async_get_houses()
-    house = await client.async_get_house(houses[0]["data"][0]["id"])
+    house = await client.async_get_house(houses[0]["id"])
 
     for asset in house.assets:
         device = asset.primary
@@ -63,6 +63,19 @@ All requests carry explicit timeouts (15 s REST, 30 s token endpoint), so "the
 cloud is unreachable" surfaces as a `MarvinConnectionError` in seconds rather
 than aiohttp's five-minute default — which matters for consumers that fail over
 to a local control path. Override with `MarvinClient(..., request_timeout=...)`.
+
+### Knowing whether push is live
+
+`MarvinRealtime.connected` is true while the hub connection is up, `running`
+while the reconnect loop is alive, and `on_connection_change(callback)` fires
+on every transition -- enough for a consumer that also polls to tighten its
+interval while push is down. The loop retries everything except an
+authentication failure, after which `running` goes false and the consumer
+should call `async_start()` again once it has a working credential.
+
+A 401 on a cached access token costs one refresh, not a sign-in: the client
+passes the rejected token back to the provider, which mints a new one (or
+hands over the one another caller already fetched) before retrying once.
 
 ## Status
 

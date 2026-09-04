@@ -19,12 +19,13 @@ import pytest
 from marvin_connected_home.client import PREFERENCE_WRITE_KEYS, MarvinClient
 from marvin_connected_home.models import House
 
-HOUSE = "House_71ae0033-30e6-4a9c-bbc8-9ffa5e0c5ba6"
+HOUSE = "House_00000000-0000-4000-8000-000000000001"
 
 
 class _FakeResponse:
     def __init__(self, status: int, text: str) -> None:
         self.status = status
+        self.headers: dict[str, str] = {}
         self._text = text
 
     async def text(self) -> str:
@@ -47,7 +48,7 @@ class _FakeSession:
 
 
 class _FakeTokens:
-    async def async_get_access_token(self) -> str:
+    async def async_get_access_token(self, *, rejected: str | None = None) -> str:
         return "jwt"
 
 

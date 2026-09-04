@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "marvin-connected-home"
-version = "0.4.0"
+dynamic = ["version"]
 description = "Async client for the Marvin Connected Home cloud API (unofficial)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -31,6 +31,9 @@ Homepage = "https://github.com/cb2206/marvin-connected-home"
 Documentation = "https://cb2206.github.io/ha-marvin-connected-home/"
 "Home Assistant integration" = "https://github.com/cb2206/ha-marvin-connected-home"
 Issues = "https://github.com/cb2206/marvin-connected-home/issues"
+
+[tool.hatch.version]
+path = "src/marvin_connected_home/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/marvin_connected_home"]

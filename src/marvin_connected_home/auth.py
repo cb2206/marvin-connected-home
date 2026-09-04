@@ -41,6 +41,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import secrets
 import time
@@ -66,9 +67,16 @@ _LOGGER = logging.getLogger(__name__)
 
 @runtime_checkable
 class TokenProvider(Protocol):
-    """Supplies a currently-valid access token."""
+    """Supplies a currently-valid access token.
 
-    async def async_get_access_token(self) -> str: ...
+    ``rejected`` is the token a caller just had refused with HTTP 401. A
+    provider that can renew must then return a *different* token -- refreshing
+    unless another caller already has -- so that one early-invalidated access
+    token costs one refresh rather than a full interactive sign-in. Providers
+    that cannot renew simply return what they have.
+    """
+
+    async def async_get_access_token(self, *, rejected: str | None = None) -> str: ...
 
 
 class StaticTokenProvider:
@@ -82,7 +90,7 @@ class StaticTokenProvider:
     def __init__(self, access_token: str) -> None:
         self._token = access_token
 
-    async def async_get_access_token(self) -> str:
+    async def async_get_access_token(self, *, rejected: str | None = None) -> str:
         return self._token
 
 
@@ -186,9 +194,17 @@ class B2CTokenProvider:
 
     # -- token lifecycle ------------------------------------------------
 
-    async def async_get_access_token(self) -> str:
+    async def async_get_access_token(self, *, rejected: str | None = None) -> str:
         async with self._lock:
-            if self._access_token and time.time() < self._expires_at - TOKEN_EXPIRY_MARGIN:
+            # A rejected token forces a refresh -- unless the token has already
+            # rotated since that caller read it, in which case the refresh has
+            # been done and every waiter on the lock gets the new one.
+            stale = rejected is not None and rejected == self._access_token
+            if (
+                not stale
+                and self._access_token
+                and time.time() < self._expires_at - TOKEN_EXPIRY_MARGIN
+            ):
                 return self._access_token
             if not self._refresh_token:
                 raise MarvinAuthError(
@@ -225,23 +241,34 @@ class B2CTokenProvider:
             async with self._session.post(
                 url, data=data, timeout=ClientTimeout(total=TOKEN_REQUEST_TIMEOUT)
             ) as response:
-                body: dict[str, Any] = await response.json(content_type=None)
-                if response.status != 200:
-                    detail = body.get("error_description") or body.get("error") or "unknown error"
-                    # A 5xx is B2C having a bad moment, not a bad credential;
-                    # only 4xx means re-authentication could help. Conflating
-                    # them turns a transient outage into a reauth prompt.
-                    if response.status >= 500:
-                        raise MarvinConnectionError(
-                            f"Token endpoint unavailable ({response.status}): {detail}"
-                        )
-                    raise MarvinAuthError(f"Token request failed ({response.status}): {detail}")
+                status = response.status
+                text = await response.text()
         except TimeoutError as err:
             raise MarvinConnectionError(
                 f"Token endpoint timed out after {TOKEN_REQUEST_TIMEOUT}s"
             ) from err
         except ClientError as err:
             raise MarvinConnectionError(f"Could not reach the token endpoint: {err}") from err
+
+        body = _json_object(text)
+        if body is None:
+            # Not B2C talking: an HTML error page from a front door, a captive
+            # portal, an empty 502. Whatever it is, it says nothing about the
+            # credential, so it must not become a reauth prompt.
+            raise MarvinConnectionError(
+                f"Token endpoint returned a non-JSON response ({status})"
+            )
+        if status != 200:
+            detail = body.get("error_description") or body.get("error") or "unknown error"
+            # A 5xx is B2C having a bad moment and a 429 is it asking for
+            # patience; neither is a bad credential. Only the remaining 4xx
+            # mean re-authentication could help. Conflating them turns a
+            # transient outage into a reauth prompt.
+            if status >= 500 or status == 429:
+                raise MarvinConnectionError(
+                    f"Token endpoint unavailable ({status}): {detail}"
+                )
+            raise MarvinAuthError(f"Token request failed ({status}): {detail}")
 
         # Marvin requests only "openid offline_access" -- no resource scope -- so
         # B2C returns an id_token and refresh_token but *no* access_token. The
@@ -271,3 +298,12 @@ class B2CTokenProvider:
             lifetime = 3600
         self._expires_at = time.time() + lifetime
         _LOGGER.debug("Renewed access token, valid for %ss", lifetime)
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    """Decode *text* as a JSON object, or ``None`` if it is anything else."""
+    try:
+        parsed = json.loads(text) if text.strip() else None
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None

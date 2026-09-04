@@ -46,22 +46,36 @@ from marvin_connected_home.const import B2C_REDIRECT_URI
 
 PKCE_FILE = pathlib.Path(".marvin-pkce.json")
 TOKENS_FILE = pathlib.Path(".marvin-tokens.json")
+STATE = "cli"
+"""Sent on the authorize call and checked on the way back. With a manual
+copy/paste there is no automatic redirect for CSRF to ride, so this is belt
+and braces; it does catch pasting the URL from a different sign-in."""
 
 
 def _write_private(path: pathlib.Path, payload: dict[str, object]) -> None:
-    # Create with 0600 atomically rather than write-then-chmod, which leaves a
-    # window where the file exists world-readable with the secret already in it.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(json.dumps(payload, indent=2))
-    path.chmod(0o600)  # repair pre-existing files created by older versions
+    """Write *payload* to *path* with mode 0600, atomically.
+
+    A fresh file is created with the mode already applied, then renamed over
+    the target. Opening the target itself with ``O_CREAT`` would only apply the
+    mode on creation, so a pre-existing world-readable file would receive the
+    secret before any ``chmod`` could repair it.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(payload, indent=2))
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 async def start() -> int:
     verifier, challenge = generate_pkce_pair()
     async with aiohttp.ClientSession() as session:
         url = B2CTokenProvider(session).build_authorization_url(
-            B2C_REDIRECT_URI, challenge, state="cli"
+            B2C_REDIRECT_URI, challenge, state=STATE
         )
     _write_private(PKCE_FILE, {"verifier": verifier})
 
@@ -86,6 +100,13 @@ async def redeem(redirect: str) -> int:
         print("No ?code= found in that value.", file=sys.stderr)
         if "error" in redirect:
             print(f"It looks like an error response: {redirect}", file=sys.stderr)
+        return 1
+    returned_state = _extract_param(redirect, "state")
+    if returned_state is not None and returned_state != STATE:
+        print(
+            "That URL came from a different sign-in; run without --redirect again.",
+            file=sys.stderr,
+        )
         return 1
 
     verifier = json.loads(PKCE_FILE.read_text())["verifier"]
@@ -141,9 +162,13 @@ def _extract_code(value: str) -> str | None:
         return None
     if "=" not in value:
         return value
-    parsed = urlparse(value)
+    return _extract_param(value, "code")
+
+
+def _extract_param(value: str, name: str) -> str | None:
+    parsed = urlparse(value.strip().strip("'\""))
     query = parse_qs(parsed.fragment or parsed.query or value.lstrip("#?"))
-    found = query.get("code")
+    found = query.get(name)
     return found[0] if found else None
 
 

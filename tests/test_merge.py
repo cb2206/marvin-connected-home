@@ -118,7 +118,9 @@ class TestDegenerateInput:
         pushed = _asset()
         assert merge_assets(Asset(asset_id="asset-1"), pushed) is pushed
 
-    def test_empty_pushed_raw_returns_push(self) -> None:
+    def test_empty_pushed_raw_keeps_cache(self) -> None:
+        # A push with nothing in it has nothing to say; discarding the cache
+        # for it would blank every entity until the next poll.
         cached = _asset()
         pushed = Asset(asset_id="asset-1")
-        assert merge_assets(cached, pushed) is pushed
+        assert merge_assets(cached, pushed) is cached

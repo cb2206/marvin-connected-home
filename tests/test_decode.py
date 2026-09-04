@@ -19,7 +19,7 @@ class TestPlainText:
 
     @pytest.mark.parametrize(
         "body",
-        ["Ok", "OK", "Success", "Perform OTA sent to device: 'eval3-0209D0F62061E49DA80139'"],
+        ["Ok", "OK", "Success", "Perform OTA sent to device: 'eval3-0123456789ABCDEF01234567'"],
     )
     def test_text_bodies(self, body: str) -> None:
         assert _decode(body) == {"message": body}

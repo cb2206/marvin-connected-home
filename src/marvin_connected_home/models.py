@@ -9,8 +9,9 @@ has not been given.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from .const import denull
@@ -27,15 +28,23 @@ def _num(raw: Any) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
+        try:
+            parsed = float(value)
+        except OverflowError:  # an int too large for a float is not a reading
+            return None
+    elif isinstance(value, str):
         try:
             parsed = float(value.strip())
         except ValueError:
             return None
-        # A sentinel can arrive in string form too; re-check after parsing.
-        return None if denull(parsed) is None else parsed
-    return None
+    else:
+        return None
+    # ``float()`` happily produces nan and inf from the strings "nan" and
+    # "inf"; neither is a measurement, and either would crash ``int()``.
+    if not math.isfinite(parsed):
+        return None
+    # A sentinel can arrive in string form too; re-check after parsing.
+    return None if denull(parsed) is None else parsed
 
 
 def _int(raw: Any) -> int | None:
@@ -66,13 +75,20 @@ def _str(raw: Any) -> str | None:
 
 
 def _dt(raw: Any) -> datetime | None:
+    """Parse an API timestamp, always returning an aware datetime.
+
+    The API writes naive ISO 8601 (``2026-07-27T02:19:07``). Verified
+    empirically to be UTC: heartbeats track wall-clock UTC to within minutes on
+    a live install, where naive *local* times would sit hours in the past.
+    """
     text = _str(raw)
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text)
+        parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 @dataclass(slots=True)
@@ -207,8 +223,8 @@ class Device:
     """A physical controller inside an asset."""
 
     device_id: str
-    """Internal id, e.g. ``eval3-0209D0F62061E49DA80139``. Required by the OTA
-    endpoint -- which will *not* accept the asset id."""
+    """Internal id, ``eval3-`` followed by hex. Required by the OTA endpoint --
+    which will *not* accept the asset id."""
 
     board_type: str | None = None
     online: bool | None = None
@@ -321,8 +337,11 @@ def merge_assets(existing: Asset, pushed: Asset) -> Asset:
     the push entirely are kept. Merging works on the ``raw`` payloads and
     re-parses, so every model invariant (sentinels, casing) still applies.
     """
-    if not existing.raw or not pushed.raw:
+    if not existing.raw:
         return pushed
+    if not pushed.raw:
+        # Nothing to merge in; keeping the cache is the safe direction.
+        return existing
 
     merged = {**existing.raw, **pushed.raw}
 

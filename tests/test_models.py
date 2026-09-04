@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 
 from marvin_connected_home.const import SENTINEL_DOUBLE, SENTINEL_INT, denull
-from marvin_connected_home.models import Asset, Environment, Firmware, House
+from marvin_connected_home.models import Asset, Environment, Firmware, House, _dt, _int, _num
 
 
 class TestSentinels:
@@ -31,6 +33,23 @@ class TestSentinels:
     def test_real_values_survive(self, value: float) -> None:
         """Notably -40 (a legitimate temperature) and the value adjacent to the sentinel."""
         assert denull(value) == value
+
+    @pytest.mark.parametrize("value", ["nan", "inf", "-inf", float("nan"), float("inf"), 10**400])
+    def test_non_finite_and_oversized_become_none(self, value: object) -> None:
+        # float() accepts these; int() and the recorder do not.
+        assert _num(value) is None
+        assert _int(value) is None
+
+    def test_naive_timestamp_is_treated_as_utc(self) -> None:
+        parsed = _dt("2026-07-27T02:19:07")
+        assert parsed is not None
+        assert parsed.tzinfo is not None
+        assert parsed.utcoffset() == timedelta(0)
+
+    def test_aware_timestamp_is_kept(self) -> None:
+        parsed = _dt("2026-07-27T02:19:07+02:00")
+        assert parsed is not None
+        assert parsed.utcoffset() == timedelta(hours=2)
 
     def test_booleans_are_not_numerics(self) -> None:
         assert denull(True) is True
@@ -90,7 +109,7 @@ class TestAsset:
             "errors": {"errorCount": 0},
             "devices": [
                 {
-                    "id": "eval3-0209D0F62061E49DA80139",
+                    "id": "eval3-0123456789ABCDEF01234567",
                     "configSettings": {
                         "hA2Position": "20",
                         "hA3Position": "60",
@@ -110,7 +129,7 @@ class TestAsset:
                         "sensorDetectedRain": True,
                         "wiFiRSSI": -53,
                         "wcBfirmwareVersion": "04.09.00",
-                        "networkInfo": {"mac": "48:27:e2:15:8f:dc", "ipaddress": "10.0.2.231"},
+                        "networkInfo": {"mac": "00:11:22:33:44:55", "ipaddress": "10.0.2.231"},
                     },
                     "status": {"deviceOnline": True, "lastHeartbeat": "2026-07-27T02:19:07"},
                 }
@@ -126,7 +145,7 @@ class TestAsset:
         assert device.locked is True
         assert device.rain_detected is True
         assert device.wifi_rssi == -53
-        assert device.network.mac == "48:27:e2:15:8f:dc"
+        assert device.network.mac == "00:11:22:33:44:55"
         assert device.last_heartbeat is not None
 
     def test_stringified_booleans_from_configsettings(self) -> None:
