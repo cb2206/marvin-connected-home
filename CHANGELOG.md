@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- Expanded the "unofficial" note into a full disclaimer covering affiliation,
+  trademarks, how the API was worked out, the absence of any
+  backward-compatibility commitment from Marvin, and the lack of warranty.
+  It now appears in both the README and the package docstring.
+
 ## 0.5.0 — 2026-09-04
 
 ### Breaking
