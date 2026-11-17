@@ -10,11 +10,11 @@ Built to be platform-agnostic so it can back a Home Assistant integration ([ha-m
 
 **This is an independent, unofficial project. It is not affiliated with, authorized by, endorsed by, or sponsored by Marvin** (Marvin Windows and Doors). "Marvin", "Marvin Connected Home", "Awaken" and "CLiC" are trademarks of their respective owners, used here only to identify the hardware this software talks to.
 
-Marvin publishes no public API and runs no developer programme. Everything here was worked out by observing the network traffic of the author's own Marvin account and the author's own windows, via the Marvin Home Android app. It uses no confidential or proprietary information from Marvin, and no access to any account, device or system other than the author's own.
+Marvin publishes no public API and runs no developer program. Everything here was worked out by observing the network traffic of the author's own Marvin account and the author's own windows, via the Marvin Home Android app. It uses no confidential or proprietary information from Marvin, and no access to any account, device or system other than the author's own.
 
-**Marvin makes no backward-compatibility commitment for these interfaces.** Authentication, endpoints, data structures and behaviour may change at any time and without notice, and when they do this library will break until someone fixes it. Marvin has already re-platformed the service once (Google Cloud IoT Core → Azure). Marvin does not support this library, and neither the breakage nor anything following from it is Marvin's responsibility. Marvin's own supported integration paths are Control4, Crestron and Amazon Alexa.
+**Marvin makes no backward-compatibility commitment for these interfaces.** Authentication, endpoints, data structures and behavior may change at any time and without notice, and when they do this library will break until someone fixes it. Marvin has already re-platformed the service once (Google Cloud IoT Core → Azure). Marvin does not support this library, and neither the breakage nor anything following from it is Marvin's responsibility. Marvin's own supported integration paths are Control4, Crestron and Amazon Alexa.
 
-Provided free under the MIT licence, **as is and without warranty of any kind**. It drives motorised windows: do not rely on it where a window failing to open, failing to close, or moving unexpectedly would matter. Use at your own risk.
+Provided free under the MIT license, **as is and without warranty of any kind**. It drives motorized windows: do not rely on it where a window failing to open, failing to close, or moving unexpectedly would matter. Use at your own risk.
 
 ## Why cloud and not local
 
@@ -95,7 +95,7 @@ hands over the one another caller already fetched) before retrying once.
 | House preferences (auto-venting) | **Verified** — all limit and toggle keys; single- and multi-key bodies both accepted |
 | Asset rename | **Verified** |
 | Firmware update trigger | **Verified** |
-| SignalR real-time | **Verified** — `AssetUpdated` and `PreferencesUpdated` modelled; `GroupStateUpdated`, `GroupListChanged`, `HouseGroupStateUpdated` reach `on_raw_message` |
+| SignalR real-time | **Verified** — `AssetUpdated` and `PreferencesUpdated` modeled; `GroupStateUpdated`, `GroupListChanged`, `HouseGroupStateUpdated` reach `on_raw_message` |
 | Shade, LED, lock, privacy-glass commands | **Inferred** from app constants — untested |
 | Group commands | **There are none.** House-wide broadcast via a House id works; server-side groups have no command endpoint — the app fans out client-side into a batched `/commands` |
 | Reboot / recalibrate | **Verified.** `async_recalibrate_device` drives the sash through full travel — put a confirmation in front of it |
@@ -135,7 +135,7 @@ the list.
 
 All of these are handled by this library. They are listed because anyone reading the raw API will hit them.
 
-**Sentinel values.** Absent numerics come back as *type minimums*, not null — `-1.7976931348623157e308` for doubles, `-2147483648` for ints — and inconsistently between sibling fields (`outdoorHumidity` uses the int sentinel inside a float while `indoorHumidity` uses the double one). Normalised to `None` via `denull()`. A sentinel recorded as a temperature will permanently corrupt long-term statistics.
+**Sentinel values.** Absent numerics come back as *type minimums*, not null — `-1.7976931348623157e308` for doubles, `-2147483648` for ints — and inconsistently between sibling fields (`outdoorHumidity` uses the int sentinel inside a float while `indoorHumidity` uses the double one). Normalized to `None` via `denull()`. A sentinel recorded as a temperature will permanently corrupt long-term statistics.
 
 **Reads are double-encoded JSON.** The body is a JSON *string* whose content is the real document, so it starts with a quote, not a brace, and must be decoded twice. SignalR's `arguments[0]` does the same thing.
 
@@ -145,7 +145,7 @@ All of these are handled by this library. They are listed because anyone reading
 
 **`GET /houses/{id}` returns only asset stubs** (`{id, name}`). The full device tree lives at `GET /houses/{id}/assets`; `async_get_house()` fetches both.
 
-**`AssetUpdated` pushes have carried the full asset in every capture — but that is observed, not guaranteed**, and the stub behaviour above proves Marvin sends partial assets in some contexts. `merge_assets()` merges a push over cached state field-preservingly, so a partial push can never flip cached config to unknown. Consumers holding state across pushes should use it instead of replacing wholesale.
+**`AssetUpdated` pushes have carried the full asset in every capture — but that is observed, not guaranteed**, and the stub behavior above proves Marvin sends partial assets in some contexts. `merge_assets()` merges a push over cached state field-preservingly, so a partial push can never flip cached config to unknown. Consumers holding state across pushes should use it instead of replacing wholesale.
 
 **Realtime reconnects forever with exponential backoff.** Individual failures log at debug; ten consecutive failures log one warning (something structural has likely changed). An authentication failure stops the loop instead of retrying — retrying cannot mint a valid token, and the consumer's own auth path will surface the problem.
 
@@ -164,7 +164,7 @@ Azure AD B2C, using the mobile app's public client id (it ships in the APK; Marv
 
 Sign in with `scripts/login.py`, which prints an authorize URL and then redeems the redirect you land on. Verified end to end, including renewal.
 
-**The bearer is the `id_token`, not an access token.** Because Marvin requests no resource scope, B2C returns only `id_token` and `refresh_token`. Their app sends the id_token as its bearer — hence a token with `aud=<client_id>` and an `emailAddress` claim — so this library does the same. Worth knowing that this is unusual: id_tokens are meant to identify a user to a client, not to authorise API calls. If Marvin ever require a properly-audienced access token, this breaks.
+**The bearer is the `id_token`, not an access token.** Because Marvin requests no resource scope, B2C returns only `id_token` and `refresh_token`. Its app sends the id_token as its bearer — hence a token with `aud=<client_id>` and an `emailAddress` claim — so this library does the same. Worth knowing that this is unusual: id_tokens are meant to identify a user to a client, not to authorize API calls. If Marvin ever requires a properly-audienced access token, this breaks.
 
 **New redirects cannot be registered against Marvin's tenant**, so a consumer has to use one that already is. The app's own `aurora://login/verify` is a custom URI scheme no browser can open (and Safari discards outright), but probing the authorize endpoint — which validates `redirect_uri` before rendering any sign-in page, answering `AADB2C90006` when it is unregistered — shows **`https://jwt.ms` is also registered**. That is Microsoft's token-inspection page, almost certainly a leftover from the Azure portal's "Run user flow" default, and it is what this library defaults to: a real page in every browser, so the code is just in the address bar.
 
@@ -196,6 +196,6 @@ python -m venv .venv && ./.venv/bin/pip install -e ".[dev]"
 
 Never commit `.mitm` capture files — they contain live bearer tokens. `.gitignore` covers them.
 
-## Licence
+## License
 
 MIT

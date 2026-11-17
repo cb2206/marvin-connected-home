@@ -9,12 +9,12 @@ Marvin publishes no public API. Everything here was worked out by observing the
 network traffic of the author's own account and the author's own windows; no
 confidential information from Marvin was used. Marvin makes no
 backward-compatibility commitment for these interfaces, so authentication,
-endpoints, data structures and behaviour may change without notice and break
+endpoints, data structures and behavior may change without notice and break
 this library. Marvin has already re-platformed the service once (Google Cloud
 IoT Core to Azure). Marvin does not support this library.
 
-Provided under the MIT licence, as is and without warranty of any kind. It
-drives motorised windows: use at your own risk.
+Provided under the MIT license, as is and without warranty of any kind. It
+drives motorized windows: use at your own risk.
 """
 
 from __future__ import annotations

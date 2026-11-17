@@ -98,7 +98,7 @@ class Firmware:
     These genuinely differ from each other -- on reference hardware the window
     control board was 04.09.00 while the on-unit control was 03.02.00 -- so
     collapsing them to one number would mislead anyone diagnosing
-    board-specific behaviour.
+    board-specific behavior.
     """
 
     window_control_board: str | None = None

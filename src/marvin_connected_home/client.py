@@ -194,7 +194,7 @@ class MarvinClient:
 
         The API expects every value as a **string**, including integers and
         booleans, so they are coerced here. Booleans must be lowercase
-        ``"true"``/``"false"`` rather than Python's capitalised ``str(True)``.
+        ``"true"``/``"false"`` rather than Python's capitalized ``str(True)``.
         """
         encoded = ("true" if value else "false") if isinstance(value, bool) else str(value)
         await self._request(
@@ -266,7 +266,7 @@ class MarvinClient:
     async def async_reboot_device(self, device_id: str) -> None:
         """Reboot the on-window controller.
 
-        Fire-and-forget: the API answers immediately with a text acknowledgement
+        Fire-and-forget: the API answers immediately with a text acknowledgment
         and there is nothing to poll afterwards. The device drops off Wi-Fi for
         roughly a minute, so expect ``deviceOnline`` to go false and the SignalR
         connection to re-negotiate.
@@ -390,7 +390,7 @@ _RETRY_DELAY = 1.0
 """Seconds before the single retry, absent a usable ``Retry-After``."""
 
 _RETRY_DELAY_MAX = 5.0
-"""Cap on honouring ``Retry-After``; beyond this the caller should decide."""
+"""Cap on honoring ``Retry-After``; beyond this the caller should decide."""
 
 
 def _retry_delay(retry_after: str | None) -> float:

@@ -208,7 +208,7 @@ def _first_id(houses: list[dict]) -> str | None:
 
 
 def _find_sentinels(house: object) -> list[str]:
-    """Any sentinel surviving into a parsed model is a normalisation bug."""
+    """Any sentinel surviving into a parsed model is a normalization bug."""
     leaks: list[str] = []
 
     def walk(obj: object, path: str) -> None:

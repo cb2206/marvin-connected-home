@@ -112,10 +112,10 @@ class TestContainment:
     async def test_cancellation_is_not_swallowed(self) -> None:
         rt, ws = _realtime(), _FakeWS()
 
-        async def cancelled(_asset: Asset) -> None:
+        async def canceled(_asset: Asset) -> None:
             raise asyncio.CancelledError
 
-        rt.on_asset_update(cancelled)
+        rt.on_asset_update(canceled)
         with pytest.raises(asyncio.CancelledError):
             await rt._handle_frame(_invocation("AssetUpdated", {"id": "a1"}), ws)
 

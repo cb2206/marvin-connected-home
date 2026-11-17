@@ -4,7 +4,7 @@ Every fact pinned here came from a proxy capture of the Android app, and each
 one contradicts a reasonable assumption:
 
 * the temperature keys are spelled differently on read and write, while their
-  humidity neighbours are not;
+  humidity neighbors are not;
 * the app sends one key per request, not a merged object;
 * a legitimate ``False`` is a value, not an absence.
 """
